@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Vorssaint
+
+import SwiftUI
+
+/// A single keyboard key drawn like a physical keycap. Used across Settings and
+/// onboarding to show shortcuts such as ⌘X / ⌘V.
+enum ReadableShortcutLabel {
+    static func text(_ value: String) -> String {
+        let names: [Character: String] = ["⌃": "Ctrl", "⌥": "Alt", "⇧": "Shift", "⌘": "Command"]
+        var result = ""
+        for character in value {
+            if let name = names[character] {
+                result += name + " + "
+            } else {
+                result.append(character)
+            }
+        }
+        if result.hasSuffix(" + ") { result.removeLast(3) }
+        return result
+    }
+}
+
+struct KeyCap: View {
+    let label: String
+
+    var body: some View {
+        Text(ReadableShortcutLabel.text(label))
+            .font(.system(size: 12, weight: .semibold, design: .rounded))
+            .frame(minWidth: 20, minHeight: 22)
+            .padding(.horizontal, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.primary.opacity(0.07))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+            )
+    }
+}
+
+/// A row of keycaps for a shortcut, e.g. ["⌘", "X"].
+struct ShortcutCaps: View {
+    let keys: [String]
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(Array(keys.enumerated()), id: \.offset) { _, key in
+                KeyCap(label: key)
+            }
+        }
+    }
+}
+
+/// Translucent HUD material behind floating panels (the shelf, the switcher, the
+/// cut-feedback HUD). Mirrors the switcher's backdrop so every floating surface
+/// matches.
+///
+/// `contrast: .high` lays a flat plate over the material, for the panels that
+/// are nothing but rows of text. The frost borrows so much of whatever window
+/// sits behind it that such a list over a bright document stops being readable,
+/// and the darker the theme the worse it reads: light text against a page of
+/// white. The plate keeps the frost visible and gives the text something to sit
+/// on. Where the system is already told to reduce transparency it makes the
+/// material opaque by itself, so the plate stays out of the way.
+///
+/// `opacity` fades the material itself, for the one panel that lets the user
+/// choose how much of the screen shows through. Reduce transparency wins over
+/// it: the whole point of that setting is that panels stop being see-through,
+/// so a stored preference must not quietly undo it.
+struct HUDBackdrop: View {
+    enum Contrast {
+        case standard
+        case high
+    }
+
+    var cornerRadius: CGFloat = 0
+    var contrast: Contrast = .standard
+    var opacity: Double = 1
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var materialOpacity: Double {
+        reduceTransparency ? 1 : min(max(opacity, 0), 1)
+    }
+
+    /// Chosen from the worst case rather than by eye: a panel over a full white
+    /// window in the dark theme, or over a full black one in the light theme,
+    /// with the material assumed to hold nothing back. At these values the
+    /// plate alone carries white text to 4.8:1 and black text to 5.3:1, both
+    /// past the 4.5:1 the accessibility guidelines ask of body text, and the
+    /// real material only ever adds to that.
+    private var plateOpacity: Double {
+        guard contrast == .high, !reduceTransparency else { return 0 }
+        return colorScheme == .dark ? 0.55 : 0.5
+    }
+
+    var body: some View {
+        HUDBackdropMaterial(cornerRadius: cornerRadius, opacity: materialOpacity)
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(colorScheme == .dark ? Color.black : Color.white)
+                    .opacity(plateOpacity)
+            )
+    }
+}
+
+/// The material itself.
+///
+/// The corner radius rounds the effect view's own layer, which matters for the
+/// behind-window blur: SwiftUI's `.clipShape` rounds the drawn content but does
+/// not clip an `NSVisualEffectView`'s behind-window material, so the blur (and
+/// the borderless window's shadow, computed from it) keeps the full rectangular
+/// bounds. Against a contrasty desktop that rectangle reads as a faint extra
+/// outline just outside the rounded card, and whether it shows depends on what
+/// is behind the window, which is why it looks intermittent. Clipping the layer
+/// to the same radius as the card removes it. Pass the card's corner radius.
+private struct HUDBackdropMaterial: NSViewRepresentable {
+    var cornerRadius: CGFloat = 0
+    var opacity: Double = 1
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .hudWindow
+        view.blendingMode = .behindWindow
+        view.state = .active
+        apply(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        apply(to: nsView)
+    }
+
+    private func apply(to view: NSVisualEffectView) {
+        view.alphaValue = CGFloat(opacity)
+        view.wantsLayer = true
+        view.layer?.cornerRadius = cornerRadius
+        view.layer?.cornerCurve = .continuous
+        view.layer?.masksToBounds = true
+    }
+}
+
+/// Plays an animated image. SwiftUI's Image shows only the first frame of a
+/// GIF, so anything that has to move goes through AppKit.
+struct AnimatedGIFView: NSViewRepresentable {
+    let image: NSImage
+
+    func makeNSView(context: Context) -> NSImageView {
+        let view = NSImageView()
+        view.imageAlignment = .alignCenter
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.animates = true
+        view.wantsLayer = true
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        return view
+    }
+
+    func updateNSView(_ view: NSImageView, context: Context) {
+        guard view.image !== image else { return }
+        view.image = image
+        view.animates = true
+    }
+}

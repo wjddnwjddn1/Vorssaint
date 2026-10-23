@@ -1,0 +1,12 @@
+build/
+.swiftpm/
+.DS_Store
+*.dSYM/
+*.zip
+*.tar.gz
+*.p12
+*.p8
+*.key
+.env
+.env.*
+xcuserdata/
