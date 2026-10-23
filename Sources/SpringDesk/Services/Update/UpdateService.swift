@@ -29,7 +29,7 @@ final class UpdateService: ObservableObject {
 
     private static let updatesDisabled = true
 
-    private let repository = "wjddnwjddn1/SpringDesk"
+    private let repository = "wjddnwjddn1/Vorssaint"
     private var downloadURL: URL?
     /// Size the release advertises for the asset, used to bound the download.
     private var downloadExpectedBytes: Int64?

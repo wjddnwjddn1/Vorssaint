@@ -7,8 +7,8 @@ import Foundation
 enum AppInfo {
     static let name = "SpringDesk"
     static let copyright = "Based on Vorssaint © 2026 Vorssaint contributors; Intel fork and local changes credited in ATTRIBUTION.md"
-    static let websiteURL = URL(string: "https://github.com/wjddnwjddn1/SpringDesk")!
-    static let repositoryURL = URL(string: "https://github.com/wjddnwjddn1/SpringDesk")!
+    static let websiteURL = URL(string: "https://github.com/wjddnwjddn1/Vorssaint")!
+    static let repositoryURL = URL(string: "https://github.com/wjddnwjddn1/Vorssaint")!
     /// The sponsors page. The project stays free; sponsorships and stars are how
     /// the community keeps it alive. Confirm the handle is exactly right before
     /// shipping to main.
