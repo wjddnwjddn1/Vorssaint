@@ -16,7 +16,7 @@ Local additions made on 2026-10-23:
 - Independent SpringDesk app name, icon, bundle and helper identifiers.
 - Automatic upstream binary updates disabled.
 
-The previously installed Intel build passed 6,639 helper checks and its app selftest. Edge-zone geometry passed 43 checks. These are historical results for the local build, not a claim that the renamed public source or every desktop interaction has been validated.
+The previously installed Intel build passed 6,639 helper checks and its app selftest. Edge-zone geometry passed 43 checks. The renamed public source also passed all 6,639 helper checks and a full Intel type check. Desktop interaction remains separately unverified.
 
 Modifier dragging has been reported working locally. Automatic edge snapping remains experimental and has not been confirmed working in real interaction. Intel preview app downloads are published under GitHub Releases. Each release includes the exact source snapshot and build scripts.
 
