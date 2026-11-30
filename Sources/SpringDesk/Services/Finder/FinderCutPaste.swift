@@ -59,15 +59,24 @@ final class FinderCutPaste: ObservableObject {
     /// pasteboard since, ⌘V is left as a normal paste.
     private var markedChangeCount = 0
 
+    // An active keyboard tap makes the window server wait for its callback
+    // before delivering the key. Keep that callback on a user-interactive
+    // run loop so unrelated typing never queues behind the app's main thread.
+    private let tapLifecycleLock = NSLock()
     private var tap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private var tapRunLoop: CFRunLoop?
+    private var tapThread: Thread?
+    private var shouldStopTapThread = false
+    private var pendingTapRestart = false
     private var panel: NSPanel?
     private var resultDismiss: DispatchWorkItem?
     private var operationGeneration = 0
     private var moveInProgress = false
     private var cutPasteEnabled = false
+    private var showHUD = true
     private var pasteImageAsFileEnabled = false
     private var imagePasteInProgress = false
+    private var appObserver: NSObjectProtocol?
 
     private static let finderBundleID = "com.apple.finder"
     private static let syntheticPasteMarker: Int64 = 0x564F5249
@@ -80,25 +89,38 @@ final class FinderCutPaste: ObservableObject {
         static let v: Int64 = 9
     }
 
-    private init() {}
+    private init() {
+        SessionActivity.shared.onChange { [weak self] _ in self?.syncWithPreferences() }
+    }
 
-    var isRunning: Bool { tap != nil }
+    var isRunning: Bool { tapLifecycleLock.withLock { tap != nil } }
+
+    private var isFinderFrontmost: Bool {
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.finderBundleID
+    }
 
     /// Applies the persisted preference; safe to call repeatedly.
     func syncWithPreferences() {
         let available = AppFeature.finderCutPaste.isAvailable
         cutPasteEnabled = available
             && UserDefaults.standard.bool(forKey: DefaultsKey.finderCutPasteEnabled)
+        showHUD = UserDefaults.standard.object(forKey: DefaultsKey.finderCutPasteShowHUD) as? Bool ?? true
         pasteImageAsFileEnabled = available
             && UserDefaults.standard.bool(forKey: DefaultsKey.finderPasteImageAsFile)
-        if (cutPasteEnabled || pasteImageAsFileEnabled), Permissions.shared.accessibility {
+        if SessionActivitySupport.tapShouldRun(featureWanted: cutPasteEnabled || pasteImageAsFileEnabled,
+                                               accessibilityGranted: AXIsProcessTrusted(),
+                                               sessionIsActive: SessionActivity.shared.isActive) {
             installTap()
         } else {
             removeTap()
         }
-        if !cutPasteEnabled {
+        if cutPasteEnabled {
+            installAppObserver()
+        } else {
+            removeAppObserver()
             clearMarks()
         }
+        refreshPanel()
     }
 
     /// Force-stops the tap regardless of the preference. Used before the app
@@ -106,67 +128,177 @@ final class FinderCutPaste: ObservableObject {
     /// leave a live tap behind.
     func suspend() {
         removeTap()
+        removeAppObserver()
         clearMarks()
+    }
+
+    private func installAppObserver() {
+        guard appObserver == nil else { return }
+        appObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleApplicationActivation()
+        }
+    }
+
+    private func removeAppObserver() {
+        if let observer = appObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            appObserver = nil
+        }
+    }
+
+    private func handleApplicationActivation() {
+        guard cutPasteEnabled else { return }
+        refreshPanel()
     }
 
     // MARK: - Event tap
 
     private func installTap() {
-        guard tap == nil else { return }
-        let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: { _, type, event, userInfo in
-                guard let userInfo else { return Unmanaged.passUnretained(event) }
-                let service = Unmanaged<FinderCutPaste>.fromOpaque(userInfo).takeUnretainedValue()
-                return service.handle(type: type, event: event)
-            },
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else { return }
-
-        self.tap = tap
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        runLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
+        let thread = tapLifecycleLock.withLock { () -> Thread? in
+            if tapThread != nil {
+                if shouldStopTapThread { pendingTapRestart = true }
+                return nil
+            }
+            shouldStopTapThread = false
+            pendingTapRestart = false
+            let thread = Thread { [weak self] in self?.runEventTap() }
+            thread.name = "SpringDesk File Shortcuts"
+            thread.qualityOfService = .userInteractive
+            tapThread = thread
+            return thread
+        }
+        thread?.start()
     }
 
     private func removeTap() {
-        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
-        if let runLoopSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes) }
-        tap = nil
-        runLoopSource = nil
+        let snapshot = tapLifecycleLock.withLock {
+            () -> (runLoop: CFRunLoop?, tap: CFMachPort?, threadExists: Bool) in
+            shouldStopTapThread = true
+            pendingTapRestart = false
+            return (tapRunLoop, tap, tapThread != nil)
+        }
+        if let tap = snapshot.tap { CGEvent.tapEnable(tap: tap, enable: false) }
+        if let runLoop = snapshot.runLoop {
+            CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
+                CFRunLoopStop(runLoop)
+            }
+            CFRunLoopWakeUp(runLoop)
+        } else if !snapshot.threadExists {
+            tapLifecycleLock.withLock {
+                shouldStopTapThread = false
+                tapThread = nil
+            }
+        }
     }
 
-    /// Runs on the main thread (the tap source lives on the main run loop), so
-    /// reading `marked` and the pasteboard here is race-free.
-    private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    private func runEventTap() {
+        autoreleasepool {
+            let runLoop = CFRunLoopGetCurrent()
+            tapLifecycleLock.withLock { tapRunLoop = runLoop }
+            guard !tapLifecycleLock.withLock({ shouldStopTapThread }) else {
+                if clearEventTapThread() { installTap() }
+                return
+            }
+
+            let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+            guard let tap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: mask,
+                callback: { _, type, event, userInfo in
+                    guard let userInfo else { return Unmanaged.passUnretained(event) }
+                    let service = Unmanaged<FinderCutPaste>.fromOpaque(userInfo).takeUnretainedValue()
+                    return service.route(type: type, event: event)
+                },
+                userInfo: Unmanaged.passUnretained(self).toOpaque()
+            ) else {
+                _ = clearEventTapThread()
+                return
+            }
+
+            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+            tapLifecycleLock.withLock { self.tap = tap }
+            CFRunLoopAddSource(runLoop, source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+
+            if tapLifecycleLock.withLock({ shouldStopTapThread }) {
+                CGEvent.tapEnable(tap: tap, enable: false)
+            } else {
+                CFRunLoopRun()
+            }
+
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFRunLoopRemoveSource(runLoop, source, .commonModes)
+            CFMachPortInvalidate(tap)
+            if clearEventTapThread() { installTap() }
+        }
+    }
+
+    private func clearEventTapThread() -> Bool {
+        tapLifecycleLock.withLock {
+            let shouldRestart = pendingTapRestart
+            tap = nil
+            tapRunLoop = nil
+            tapThread = nil
+            shouldStopTapThread = false
+            pendingTapRestart = false
+            return shouldRestart
+        }
+    }
+
+    /// Runs on the tap thread. Every key except plain Command-X/C/V returns
+    /// after reading only the event itself; the rare candidate is handed to
+    /// the main thread where the service's UI and pasteboard state live.
+    private func route(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            // removeTap() switches the tap off itself, and that is reported
+            // here like a disable by the system. A stop under way has nothing
+            // to recover: syncing would start the tap again under a suspend().
+            let currentTap = tapLifecycleLock.withLock { shouldStopTapThread ? nil : tap }
+            if SessionActivity.shared.isActive, AXIsProcessTrusted(), let currentTap {
+                CGEvent.tapEnable(tap: currentTap, enable: true)
+            } else if currentTap != nil {
+                DispatchQueue.main.async { [weak self] in self?.syncWithPreferences() }
+            }
             return Unmanaged.passUnretained(event)
         }
+        guard type == .keyDown,
+              event.getIntegerValueField(.eventSourceUserData) != Self.syntheticPasteMarker
+        else { return Unmanaged.passUnretained(event) }
+
+        let flags = event.flags
+        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        guard flags.contains(.maskCommand),
+              !flags.contains(.maskControl), !flags.contains(.maskAlternate),
+              keyCode == Key.x || keyCode == Key.c || keyCode == Key.v
+        else { return Unmanaged.passUnretained(event) }
+
+        var verdict: Unmanaged<CGEvent>?
+        DispatchQueue.main.sync {
+            verdict = self.handle(event: event)
+        }
+        return verdict
+    }
+
+    /// Runs on the main thread, so reading `marked` and the pasteboard here is
+    /// race-free.
+    private func handle(event: CGEvent) -> Unmanaged<CGEvent>? {
         // Accessibility gone (e.g. reset): the AX focus check below would hang
         // inside the tap and freeze the keyboard, so pass the keystroke through.
         // Cached here to keep a live TCC round-trip off the per-keystroke path;
         // the live check sits right before the AX focus lookup, where it runs
         // only for an actual ⌘X/C/V in Finder.
         guard Permissions.shared.accessibility else { return Unmanaged.passUnretained(event) }
-        guard type == .keyDown else { return Unmanaged.passUnretained(event) }
-        guard event.getIntegerValueField(.eventSourceUserData) != Self.syntheticPasteMarker else {
-            return Unmanaged.passUnretained(event)
-        }
 
         let flags = event.flags
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
 
-        // Only plain ⌘ + X/C/V, with Finder frontmost and no text being edited.
-        guard flags.contains(.maskCommand),
-              !flags.contains(.maskControl), !flags.contains(.maskAlternate),
-              keyCode == Key.x || keyCode == Key.c || keyCode == Key.v,
-              NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.finderBundleID,
+        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.finderBundleID,
               AXIsProcessTrusted(),
               !isEditingText()
         else { return Unmanaged.passUnretained(event) }
@@ -306,11 +438,8 @@ final class FinderCutPaste: ObservableObject {
     /// paste shortcuts must be left to the system (e.g. renaming a file).
     private func isEditingText() -> Bool {
         let system = AXUIElementCreateSystemWide()
-        // The whole session's typing waits for this tap to answer, and this
-        // question goes to whichever app is in front. A file browser reading a
-        // share that went away is exactly the app that stops answering, so the
-        // wait is kept short enough not to be felt.
-        AXUIElementSetMessagingTimeout(system, 0.15)
+        // No cap here: on the system-wide element a timeout is the default for
+        // every question this process asks, whoever asks it (#938).
         var focused: CFTypeRef?
         guard AXUIElementCopyAttributeValue(system, "AXFocusedUIElement" as CFString, &focused) == .success,
               let focused,
@@ -365,7 +494,8 @@ final class FinderCutPaste: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let destPath = FinderBridge.insertionLocationPath() else {
                 DispatchQueue.main.async {
-                    self?.finishPaste(generation: generation, moved: 0, failed: urls.count)
+                    self?.finishPaste(generation: generation, moved: 0, failed: urls.count,
+                                      stillCut: [])
                 }
                 return
             }
@@ -373,6 +503,7 @@ final class FinderCutPaste: ObservableObject {
             let fm = FileManager.default
             let plan = Self.progressPlan(urls: urls, dir: dir)
             var moved = 0, failed = 0
+            var refused: [URL] = []
             var finishedBytes: Int64 = 0
             for (index, src) in urls.enumerated() {
                 if plan.showsProgress {
@@ -385,7 +516,7 @@ final class FinderCutPaste: ObservableObject {
                                               totalBytes: plan.totalBytes))
                 }
                 var poller: DispatchSourceTimer?
-                let success = Self.move(src, into: dir, fm: fm) { dest in
+                let outcome = Self.move(src, into: dir, fm: fm) { dest in
                     guard plan.showsProgress, plan.totalBytes > 0 else { return }
                     poller = self?.makeBytePoller(destination: dest,
                                                   generation: generation,
@@ -396,10 +527,25 @@ final class FinderCutPaste: ObservableObject {
                 }
                 poller?.cancel()
                 finishedBytes += plan.sizes[index] ?? 0
-                if success { moved += 1 } else { failed += 1 }
+                switch outcome {
+                case .moved: moved += 1
+                case .failed: failed += 1
+                case .needsPrivileges:
+                    refused.append(src)
+                }
+            }
+            var stillCut: [URL] = []
+            if !refused.isEmpty {
+                let canceled = FinderBridge.move(refused, into: dir).canceled
+                let result = CutPastePrivilegeSupport.reconcile(
+                    refused, into: dir, canceled: canceled, fm: fm)
+                moved += result.moved
+                failed += result.failed
+                stillCut = result.stillCut
             }
             DispatchQueue.main.async {
-                self?.finishPaste(generation: generation, moved: moved, failed: failed)
+                self?.finishPaste(generation: generation, moved: moved, failed: failed,
+                                  stillCut: stillCut)
             }
         }
     }
@@ -476,37 +622,49 @@ final class FinderCutPaste: ObservableObject {
         }
     }
 
-    private func finishPaste(generation: Int, moved: Int, failed: Int) {
+    private func finishPaste(generation: Int, moved: Int, failed: Int, stillCut: [URL]) {
         guard generation == operationGeneration else { return }
         // Invalidate the generation so a progress publish still in flight from
         // a just-cancelled poller can't revive the moving state after this.
         operationGeneration += 1
         moveInProgress = false
         moveProgress = nil
-        marked = []
-        markedChangeCount = 0
+        marked = stillCut.isEmpty ? [] : marked.filter { stillCut.contains($0.url) }
+        if marked.isEmpty {
+            markedChangeCount = 0
+        }
+        guard moved > 0 || failed > 0 else {
+            refreshPanel()
+            return
+        }
         lastResult = MoveResult(moved: moved, failed: failed)
         refreshPanel()
         scheduleResultDismiss()
+    }
+
+    private enum MoveOutcome {
+        case moved
+        case failed
+        case needsPrivileges
     }
 
     /// `willCopy` fires with the final destination just before the actual
     /// move, and only when one happens (not for no-op moves into the same
     /// folder), so the caller can watch the destination grow.
     private static func move(_ src: URL, into dir: URL, fm: FileManager,
-                             willCopy: (URL) -> Void = { _ in }) -> Bool {
+                             willCopy: (URL) -> Void = { _ in }) -> MoveOutcome {
         // A no-op move (already in the destination) counts as success.
         if src.deletingLastPathComponent().standardizedFileURL.path == dir.standardizedFileURL.path {
-            return true
+            return .moved
         }
-        guard fm.fileExists(atPath: src.path) else { return false }
+        guard fm.fileExists(atPath: src.path) else { return .failed }
         let dest = uniqueDestination(for: src.lastPathComponent, in: dir, fm: fm)
         willCopy(dest)
         do {
             try fm.moveItem(at: src, to: dest)
-            return true
+            return .moved
         } catch {
-            return false
+            return CutPastePrivilegeSupport.needsPrivileges(error) ? .needsPrivileges : .failed
         }
     }
 
@@ -567,7 +725,13 @@ final class FinderCutPaste: ObservableObject {
     }
 
     private func refreshPanel() {
-        if marked.isEmpty, lastResult == nil {
+        guard showHUD else {
+            panel?.orderOut(nil)
+            return
+        }
+        if marked.isEmpty, lastResult == nil, moveProgress == nil {
+            panel?.orderOut(nil)
+        } else if !isFinderFrontmost && lastResult == nil && moveProgress == nil {
             panel?.orderOut(nil)
         } else {
             showPanel()
@@ -575,6 +739,14 @@ final class FinderCutPaste: ObservableObject {
     }
 
     private func showPanel() {
+        guard showHUD else {
+            panel?.orderOut(nil)
+            return
+        }
+        guard isFinderFrontmost || lastResult != nil || moveProgress != nil else {
+            panel?.orderOut(nil)
+            return
+        }
         let panel = ensurePanel()
         let view = panel.contentViewController!.view
         view.layoutSubtreeIfNeeded()
@@ -589,9 +761,9 @@ final class FinderCutPaste: ObservableObject {
 
     private func ensurePanel() -> NSPanel {
         if let panel { return panel }
-        let panel = NSPanel(contentRect: .zero,
-                            styleMask: [.borderless, .nonactivatingPanel],
-                            backing: .buffered, defer: false)
+        let panel = OverlayPanel(contentRect: .zero,
+                                 styleMask: [.borderless, .nonactivatingPanel],
+                                 backing: .buffered, defer: false)
         panel.level = .statusBar
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -614,11 +786,14 @@ final class FinderCutPaste: ObservableObject {
 /// for some users. Same Finder Automation permission as before; nothing new.
 /// Callers run this off the main thread so a slow Finder never blocks the UI or
 /// the event taps.
-private enum FinderBridge {
+enum FinderBridge {
     private static let finderBundleID = "com.apple.finder"
 
-    static func selectionURLs() -> [URL] {
-        guard AppleScriptRunner.consentToAutomate(bundleID: finderBundleID) else { return [] }
+    static func selectionURLs(requestPermission: Bool = true) -> [URL] {
+        let allowed = requestPermission
+            ? AppleScriptRunner.consentToAutomate(bundleID: finderBundleID)
+            : Permissions.automationStatus(for: .finder) == .granted
+        guard allowed else { return [] }
         let script = """
         tell application "Finder"
             set out to ""
@@ -632,6 +807,26 @@ private enum FinderBridge {
         guard result.ok else { return [] }
         return result.output.split(whereSeparator: \.isNewline)
             .map { URL(fileURLWithPath: String($0)) }
+    }
+
+    static func move(_ urls: [URL], into dir: URL) -> (ok: Bool, canceled: Bool) {
+        guard AppleScriptRunner.consentToAutomate(bundleID: finderBundleID) else {
+            return (false, false)
+        }
+        let targets = urls
+            .map { "set end of targets to (POSIX file \(AppleScriptRunner.literal($0.path)) as alias)" }
+            .joined(separator: "\n")
+        let script = """
+        with timeout of 600 seconds
+            tell application "Finder"
+                set targets to {}
+                \(targets)
+                move targets to folder (POSIX file \(AppleScriptRunner.literal(dir.path)) as alias) without replacing
+            end tell
+        end timeout
+        """
+        let result = AppleScriptRunner.runDetailed(script)
+        return (result.ok, result.errorNumber == -128)
     }
 
     static func insertionLocationPath() -> String? {

@@ -11,9 +11,6 @@ final class DiskSampler {
         var wholeDisk: String?
         var fileSystem: String?
         var ioCounterIDs: [String] = []
-        var totalBytes: UInt64?
-        var freeBytes: UInt64?
-        var usedBytes: UInt64?
         var isInternal: Bool?
         var isRemovable: Bool?
         var isEjectable: Bool?
@@ -47,18 +44,19 @@ final class DiskSampler {
             let isInternal = metadata.isInternal ?? volume.isInternal
             let isRemovable = metadata.isRemovable ?? volume.isRemovable
             let isEjectable = (metadata.isEjectable ?? volume.isEjectable) || (!isInternal && isRemovable)
-            let capacity = Self.bestCapacity(volume: volume, metadata: metadata)
             return DiskDeviceReading(id: volume.mountPath,
                                      name: volume.name,
                                      mountPath: volume.mountPath,
+                                     volumeUUID: volume.volumeUUID,
                                      bsdName: metadata.bsdName,
                                      wholeDisk: wholeDisk,
                                      ioCounterID: counter?.id,
                                      fileSystem: metadata.fileSystem
                                          ?? DiskSupport.fileSystemLabel(type: volume.fileSystemType),
-                                     totalBytes: capacity.total,
-                                     freeBytes: capacity.free,
-                                     usedBytes: capacity.used,
+                                     totalBytes: volume.totalBytes,
+                                     freeBytes: volume.freeBytes,
+                                     purgeableBytes: volume.purgeableBytes,
+                                     usedBytes: volume.usedBytes,
                                      isInternal: isInternal,
                                      isRemovable: isRemovable,
                                      isEjectable: isEjectable,
@@ -79,24 +77,6 @@ final class DiskSampler {
             }
         }
         return nil
-    }
-
-    private static func bestCapacity(volume: MountedVolume, metadata: DiskMetadata)
-        -> (total: UInt64, free: UInt64, used: UInt64) {
-        let total = volume.totalBytes > 0 ? volume.totalBytes : (metadata.totalBytes ?? 0)
-        let free: UInt64
-        if volume.freeBytes > 0 {
-            free = volume.freeBytes
-        } else if let metadataFree = metadata.freeBytes {
-            free = metadataFree
-        } else {
-            free = 0
-        }
-        if let metadataUsed = metadata.usedBytes, volume.freeBytes == 0 {
-            return (total, min(free, total), min(metadataUsed, total))
-        }
-        let clampedFree = min(free, total)
-        return (total, clampedFree, total - clampedFree)
     }
 
     private func ratesAndTotals(for diskID: String, counters: DiskIOCounters, now: TimeInterval)
@@ -129,9 +109,10 @@ final class DiskSampler {
         // lightweight identity. Synthesized APFS BSD names carry no
         // IOBlockStorageDriver statistics (they live on the physical store, e.g.
         // disk0), so a lightweight identity would zero the IO metric and fork
-        // session totals under a new disk ID. Capacity stays fresh either way —
-        // bestCapacity prefers the statfs volume values. A background cold start
-        // pays a single diskutil run per volume.
+        // session totals under a new disk ID. Capacity is read separately on
+        // every sample and never falls back to this identity cache, even when
+        // the current free or used count is zero. A background cold start pays
+        // a single diskutil run per volume.
         if !refresh,
            let cached = metadataCache[volume.mountPath],
            cached.isFull,
@@ -153,8 +134,10 @@ final class DiskSampler {
     private struct MountedVolume {
         var name: String
         var mountPath: String
+        var volumeUUID: String?
         var totalBytes: UInt64
         var freeBytes: UInt64
+        var purgeableBytes: UInt64?
         var usedBytes: UInt64
         var isInternal: Bool
         var isRemovable: Bool
@@ -169,11 +152,12 @@ final class DiskSampler {
             .volumeLocalizedNameKey,
             .volumeTotalCapacityKey,
             .volumeAvailableCapacityKey,
-            .volumeAvailableCapacityForImportantUsageKey,
             .volumeIsInternalKey,
+            .volumeIsReadOnlyKey,
             .volumeIsRemovableKey,
             .volumeIsEjectableKey,
             .volumeIsLocalKey,
+            .volumeUUIDStringKey,
         ]
         guard let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: Array(keys),
                                                                options: [.skipHiddenVolumes]) else {
@@ -185,18 +169,22 @@ final class DiskSampler {
                   values.volumeIsLocal != false,
                   let total = positiveUInt(values.volumeTotalCapacity),
                   total > 0 else { return nil }
-            let free = positiveUInt(values.volumeAvailableCapacityForImportantUsage, requiringPositive: true)
-                ?? positiveUInt(values.volumeAvailableCapacity, requiringPositive: true)
-                ?? positiveUInt(values.volumeAvailableCapacityForImportantUsage)
-                ?? positiveUInt(values.volumeAvailableCapacity)
-                ?? 0
+            // Missing capacity is not evidence that a volume is full. As with
+            // a missing total, leave it out until a current reading is available.
+            guard let capacity = DiskSupport.capacity(
+                total: total,
+                rawFree: positiveUInt(values.volumeAvailableCapacity),
+                importantFree: importantFree(for: url, isReadOnly: values.volumeIsReadOnly == true)
+            ) else { return nil }
             let name = values.volumeLocalizedName ?? values.volumeName ?? url.lastPathComponent
             let identity = statfsIdentity(for: url.path)
             return MountedVolume(name: name.isEmpty ? url.path : name,
                                  mountPath: url.path,
+                                 volumeUUID: values.volumeUUIDString,
                                  totalBytes: total,
-                                 freeBytes: min(free, total),
-                                 usedBytes: total - min(free, total),
+                                 freeBytes: capacity.free,
+                                 purgeableBytes: capacity.purgeable,
+                                 usedBytes: capacity.used,
                                  isInternal: values.volumeIsInternal ?? false,
                                  isRemovable: values.volumeIsRemovable ?? false,
                                  isEjectable: values.volumeIsEjectable ?? false,
@@ -226,19 +214,20 @@ final class DiskSampler {
         return (bsdName, fileSystemType)
     }
 
+    /// Free space counting what the system would purge to make room. Only a
+    /// writable volume can answer it: asking a mounted image costs a round
+    /// trip to the purge service and comes back as an error on every sample,
+    /// which is what filled the log while a disk image was attached.
+    private static func importantFree(for url: URL, isReadOnly: Bool) -> UInt64? {
+        guard !isReadOnly,
+              let values = try? url.resourceValues(
+                forKeys: [.volumeAvailableCapacityForImportantUsageKey]) else { return nil }
+        return positiveUInt(values.volumeAvailableCapacityForImportantUsage)
+    }
+
     private static func positiveUInt(_ value: Int?) -> UInt64? {
         guard let value, value >= 0 else { return nil }
         return UInt64(value)
-    }
-
-    private static func positiveUInt(_ value: Int?, requiringPositive: Bool) -> UInt64? {
-        guard let result = positiveUInt(value), !requiringPositive || result > 0 else { return nil }
-        return result
-    }
-
-    private static func positiveUInt(_ value: Int64?, requiringPositive: Bool) -> UInt64? {
-        guard let result = positiveUInt(value), !requiringPositive || result > 0 else { return nil }
-        return result
     }
 
     private static func positiveUInt(_ value: Int64?) -> UInt64? {
@@ -254,10 +243,6 @@ final class DiskSampler {
         let wholeDisk = physicalWholeDisk(from: physicalStore)
             ?? physicalWholeDisk(from: parentWholeDisk)
             ?? physicalWholeDisk(from: bsdName)
-        let total = DiskSupport.uint(info["APFSContainerSize"]) ?? DiskSupport.uint(info["TotalSize"])
-        let free = DiskSupport.uint(info["APFSContainerFree"]) ?? DiskSupport.uint(info["FreeSpace"])
-        let used = DiskSupport.uint(info["CapacityInUse"])
-            ?? total.flatMap { total in free.map { total >= $0 ? total - $0 : 0 } }
         let status = info["SMARTStatus"] as? String
         let vendorKeys = info["SMARTDeviceSpecificKeysMayVaryNotGuaranteed"] as? [String: Any]
         let ioIDs = ioCounterIDs(bsdName: bsdName,
@@ -269,9 +254,6 @@ final class DiskSampler {
                             fileSystem: DiskSupport.fileSystemLabel(type: info["FilesystemType"] as? String,
                                                                     name: info["FilesystemName"] as? String),
                             ioCounterIDs: ioIDs,
-                            totalBytes: total,
-                            freeBytes: free,
-                            usedBytes: used,
                             isInternal: info["Internal"] as? Bool,
                             isRemovable: (info["RemovableMediaOrExternalDevice"] as? Bool)
                                 ?? (info["Removable"] as? Bool)
@@ -307,26 +289,14 @@ final class DiskSampler {
     }
 
     private static func runDiskutilInfo(_ mountPath: String) -> [String: Any]? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
-        process.arguments = ["info", "-plist", mountPath]
-        let output = Pipe()
-        process.standardOutput = output
-        // An error stream nobody reads fills up and stops the command for
-        // good, so it goes nowhere instead of into a pipe.
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
-        // Read first, wait second: a volume whose description does not fit in
-        // the pipe would otherwise leave both sides waiting on each other.
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return nil }
+        let result = BoundedProcessRunner.run(
+            "/usr/sbin/diskutil", ["info", "-plist", mountPath],
+            timeout: 5, maxOutputBytes: 1024 * 1024)
+        guard result.status == 0 else { return nil }
         var format = PropertyListSerialization.PropertyListFormat.xml
-        guard let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: &format),
+        guard let plist = try? PropertyListSerialization.propertyList(from: result.output,
+                                                                      options: [],
+                                                                      format: &format),
               let dict = plist as? [String: Any] else { return nil }
         return dict
     }

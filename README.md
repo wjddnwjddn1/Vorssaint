@@ -6,7 +6,7 @@ This is an independent source fork, not an official Vorssaint release. The repos
 
 ## Status
 
-Source-only preview based on HectorPalomeque/vorssaint-utils-intel tag `v3.3.0-intel`, commit `7588c3f6142ba9c6d817052b4d45c3e10eb96d27`. That tag identifies its app version as 3.3.2. This is not the current upstream 3.4.2 release.
+Source-only Intel-compatible build based on upstream Vorssaint `3.4.5` with Intel SMC temperature sensor mapping (`TC*`, `TG*`, `TCGC`) and Dynamic Island / Notch support.
 
 Local additions made on 2026-10-23:
 

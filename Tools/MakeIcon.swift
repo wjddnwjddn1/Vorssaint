@@ -104,14 +104,15 @@ func renderAppIcon(px: Int) -> Data? {
 // MARK: - Menu bar glyph (template)
 
 func renderMenuBarIcon(scale: Int) -> Data? {
-    // 20×14 pt canvas fits the wide mark nicely in a 24 pt menu bar.
-    let width = 20 * scale, height = 14 * scale
+    // 26×20 pt canvas matches BlackHoleGlyph.pointSize with margin so ink never touches the edge.
+    let width = 26 * scale, height = 20 * scale
     guard let rep = bitmapCanvas(width, height), let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
-    rep.size = NSSize(width: 20, height: 14)
+    rep.size = NSSize(width: 26, height: 20)
 
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = ctx
-    drawMark(into: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+    let canvas = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height))
+    drawMark(into: canvas.insetBy(dx: CGFloat(2 * scale), dy: CGFloat(2 * scale)))
     NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])
 }

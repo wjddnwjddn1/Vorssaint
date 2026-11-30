@@ -6,8 +6,8 @@ import AppKit
 /// Completes the on-disk rename for installs carried over from a pre-2.5 build.
 ///
 /// The in-app updater shipped in those builds installs the new version AT THE
-/// OLD PATH ("/Applications/SpringDesk Utils.app"), so right after updating the
-/// app is running from a bundle still named "SpringDesk Utils.app". We rename
+/// OLD PATH ("/Applications/SpringDesk.app"), so right after updating the
+/// app is running from a bundle still named "SpringDesk.app". We rename
 /// that bundle to "SpringDesk.app" through a detached helper that runs only after
 /// we quit (so a running bundle is never mutated), then relaunch. The bundle id
 /// is unchanged, so granted permissions follow the bundle to its new path.
@@ -22,7 +22,7 @@ import AppKit
 /// could mistake the just-updated app for a leftover; that is fixed by routing
 /// the old-name case to a rename and comparing canonical paths everywhere else.
 enum BundleMigration {
-    private static let oldName = "SpringDesk Utils.app"
+    private static let oldName = "SpringDesk.app"
     private static let newName = "SpringDesk.app"
 
     /// Returns true when the app is about to quit and relaunch under the new
@@ -73,10 +73,9 @@ enum BundleMigration {
             .appendingPathComponent("vorssaint-rename-\(pid)-\(UUID().uuidString).sh")
         do {
             try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/bin/sh")
-            task.arguments = [scriptURL.path, oldPath, newPath, "\(pid)"]
-            try task.run()
+            // Its own session: the script waits for this app to exit before it
+            // renames the bundle, which it can only do from outside our session.
+            try DetachedProcess.spawn("/bin/sh", [scriptURL.path, oldPath, newPath, "\(pid)"])
         } catch {
             try? FileManager.default.removeItem(at: scriptURL)
             return false   // could not stage the rename; keep running as we are

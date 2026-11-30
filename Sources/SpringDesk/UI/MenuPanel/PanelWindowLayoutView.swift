@@ -8,10 +8,14 @@ struct PanelWindowLayoutView: View {
     @ObservedObject private var permissions = Permissions.shared
     @ObservedObject private var service = WindowLayoutService.shared
     @AppStorage(DefaultsKey.windowLayoutShortcutsEnabled) private var shortcutsEnabled = true
+    @AppStorage(DefaultsKey.windowEdgeSnapEnabled) private var edgeSnapEnabled = false
+    @AppStorage(DefaultsKey.windowEdgeSnapDisabledZones) private var edgeSnapDisabledZones = ""
+    @AppStorage(DefaultsKey.windowEdgeSnapZoneActions) private var edgeSnapZoneActions = ""
     @AppStorage(DefaultsKey.windowGestureEnabled) private var gestureEnabled = false
     @AppStorage(DefaultsKey.windowGestureModifiers) private var gestureModifiers = WindowGestureSupport.defaultModifierStorageValue
     @AppStorage(DefaultsKey.windowLayoutHiddenActions) private var hiddenActionsRaw = ""
     @State private var editingActions = false
+    @State private var systemTilingEnabled = WindowEdgeSnapSupport.isSystemTilingEnabled
 
     var onClose: () -> Void
 
@@ -28,15 +32,24 @@ struct PanelWindowLayoutView: View {
         VStack(alignment: .leading, spacing: 10) {
             header
             intro
-            actionGroup(title: text.halves, actions: [.leftHalf, .rightHalf, .topHalf, .bottomHalf])
-            actionGroup(title: text.thirds, actions: [.leftThird, .centerThird, .rightThird, .leftTwoThirds, .rightTwoThirds])
+            actionGroup(title: text.halves, actions: [.leftHalf, .rightHalf, .topHalf, .bottomHalf, .centerHalf])
+            actionGroup(title: text.thirds, actions: [
+                .leftThird, .centerThird, .rightThird, .leftTwoThirds, .rightTwoThirds, .centerTwoThirds,
+                .topThird, .middleThird, .bottomThird, .topTwoThirds, .bottomTwoThirds,
+            ])
+            actionGroup(title: text.quarterRows, actions: [
+                .topQuarter, .upperMiddleQuarter, .lowerMiddleQuarter, .bottomQuarter,
+            ])
+            actionGroup(title: text.quarterColumns, actions: [
+                .leftQuarter, .leftMiddleQuarter, .rightMiddleQuarter, .rightQuarter,
+            ])
             actionGroup(title: text.sixths, actions: [
                 .topLeftSixth, .topCenterSixth, .topRightSixth,
                 .bottomLeftSixth, .bottomCenterSixth, .bottomRightSixth,
             ])
             actionGroup(title: text.corners, actions: [.topLeft, .topRight, .bottomLeft, .bottomRight])
             actionGroup(title: text.other, actions: [
-                .maximize, .fullScreen, .center, .previousDisplay, .nextDisplay, .restore,
+                .maximize, .marginMaximize, .fullScreen, .center, .previousDisplay, .nextDisplay, .restore,
             ])
             if let message = resultMessage {
                 Label(message, systemImage: resultSymbol)
@@ -45,8 +58,15 @@ struct PanelWindowLayoutView: View {
                     .panelCard()
             }
         }
-        .onAppear { PanelInteractionState.shared.keepsPopoverOpen = true }
-        .onDisappear { PanelInteractionState.shared.keepsPopoverOpen = false }
+        .onAppear {
+            PanelInteractionState.shared.viewKeepsPopoverOpen = true
+            refreshSystemTilingState()
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshSystemTilingState()
+        }
+        .onDisappear { PanelInteractionState.shared.viewKeepsPopoverOpen = false }
     }
 
     private var header: some View {
@@ -92,6 +112,46 @@ struct PanelWindowLayoutView: View {
 
     private var intro: some View {
         VStack(alignment: .leading, spacing: 6) {
+            Toggle(text.edgeSnapEnable, isOn: $edgeSnapEnabled)
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .font(.system(size: 10.5, weight: .medium))
+                .onChange(of: edgeSnapEnabled) { _, _ in
+                    WindowLayoutService.shared.syncWithPreferences()
+                }
+            Text(text.edgeSnapCaption)
+                .font(.system(size: 9.5))
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            if edgeSnapEnabled {
+                WindowEdgeSnapZonePicker(disabledZonesStorage: $edgeSnapDisabledZones,
+                                         zoneActionsStorage: $edgeSnapZoneActions,
+                                         text: text,
+                                         resetTitle: l10n.s.shortcutReset,
+                                         compact: true)
+                    .onChange(of: edgeSnapDisabledZones) { _, _ in
+                        WindowLayoutService.shared.syncWithPreferences()
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+            if systemTilingEnabled {
+                Label(text.edgeSnapSystemConflict, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                if edgeSnapEnabled {
+                    Text(text.edgeSnapWaitingForSystem)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Button(text.edgeSnapOpenSystemSettings) {
+                    NSWorkspace.shared.open(WindowEdgeSnapSupport.desktopAndDockSettingsURL)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+            Divider()
             Text(text.caption)
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
@@ -146,6 +206,11 @@ struct PanelWindowLayoutView: View {
             }
         }
         .panelCard()
+    }
+
+    private func refreshSystemTilingState() {
+        systemTilingEnabled = WindowEdgeSnapSupport.isSystemTilingEnabled
+        WindowLayoutService.shared.syncWithPreferences()
     }
 
     @ViewBuilder

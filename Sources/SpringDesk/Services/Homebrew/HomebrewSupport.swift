@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 
+import Darwin
 import Foundation
 
 enum HomebrewPackageKind: String, CaseIterable, Identifiable {
@@ -20,11 +21,33 @@ struct HomebrewPackage: Identifiable, Hashable {
     var homepage: String?
     var popularity: HomebrewPopularity?
     var update: HomebrewPackageUpdate?
+    /// nil when brew does not report it (older brew, casks, search results).
+    var installedOnRequest: Bool?
+    /// Installed formulae this package needs, as brew names them: the runtime
+    /// closure for a formula, the declared formulae for a cask.
+    var requires: [String] = []
 
     var id: String { "\(kind.rawValue):\(name)" }
     var isInstalled: Bool { installedVersion != nil }
     var hasUpdateAvailable: Bool { update != nil }
     var versionText: String? { installedVersion ?? stableVersion }
+}
+
+enum HomebrewSearchResults {
+    static func reconciled(_ results: [HomebrewPackage],
+                           installed: [HomebrewPackage]) -> [HomebrewPackage] {
+        let installedByID = Dictionary(uniqueKeysWithValues: installed.map { ($0.id, $0) })
+        return results.map { result in
+            if var current = installedByID[result.id] {
+                current.popularity = result.popularity ?? current.popularity
+                return current
+            }
+            var current = result
+            current.installedVersion = nil
+            current.update = nil
+            return current
+        }
+    }
 }
 
 struct HomebrewPackageUpdate: Hashable {
@@ -54,6 +77,123 @@ struct HomebrewCaskRecord: Hashable {
     let displayName: String
     let installedVersion: String?
     let appFileNames: [String]
+    let appPaths: [String]
+
+    init(token: String,
+         displayName: String,
+         installedVersion: String?,
+         appFileNames: [String],
+         appPaths: [String] = []) {
+        self.token = token
+        self.displayName = displayName
+        self.installedVersion = installedVersion
+        self.appFileNames = appFileNames
+        self.appPaths = appPaths
+    }
+}
+
+enum HomebrewOwnershipError: Error {
+    case unavailable
+}
+
+enum HomebrewOwnershipSupport {
+    /// Resolves a package only when its catalog points at this exact app. A
+    /// same-named copy elsewhere must never make an unrelated package eligible
+    /// for a destructive command.
+    static func packageManagingApplication(atPath rawPath: String,
+                                           installed: [HomebrewCaskRecord]) -> Result<HomebrewPackage?, HomebrewOwnershipError> {
+        let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        let exact = installed.filter { record in
+            record.appPaths.contains {
+                URL(fileURLWithPath: $0).standardizedFileURL.path == path
+            }
+        }
+        if exact.count == 1 {
+            return .success(package(from: exact[0]))
+        }
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        guard exact.isEmpty,
+              !installed.contains(where: { $0.appPaths.isEmpty && $0.appFileNames.contains(name) }) else {
+            // A missing target or multiple owners cannot authorize either a
+            // package command or ordinary removal of a possibly managed app.
+            return .failure(.unavailable)
+        }
+        return .success(nil)
+    }
+
+    private static func package(from record: HomebrewCaskRecord) -> HomebrewPackage {
+        HomebrewPackage(kind: .cask,
+                        name: record.token,
+                        displayName: record.displayName,
+                        desc: nil,
+                        installedVersion: record.installedVersion,
+                        stableVersion: nil,
+                        homepage: nil)
+    }
+}
+
+enum HomebrewDependencyGraph {
+    static func display(_ visible: [HomebrewPackage],
+                        installed: [HomebrewPackage],
+                        groupDependencies: Bool) -> (rows: [HomebrewPackage],
+                                                     dependencies: [String: [HomebrewPackage]],
+                                                     orphans: [HomebrewPackage]) {
+        if groupDependencies { return fold(visible, installed: installed) }
+        return (visible, [:], [])
+    }
+
+    /// Splits installed packages into rows the person asked for and, under
+    /// each, the installed dependencies it reaches. Only packages in `visible`
+    /// become rows, so a filter never hides a dependency whose parent it hid.
+    /// A dependency nothing visible reaches stays a row of its own. One with a
+    /// pending update stays under its parents, and those parents move up with
+    /// the packages that have updates. A dependency no installed package needs
+    /// any more is an orphan, listed apart with its update if it has one.
+    static func fold(_ visible: [HomebrewPackage],
+                     installed: [HomebrewPackage]) -> (rows: [HomebrewPackage],
+                                                       dependencies: [String: [HomebrewPackage]],
+                                                       orphans: [HomebrewPackage]) {
+        guard installed.contains(where: { $0.installedOnRequest != nil }) else { return (visible, [:], []) }
+        var byName: [String: HomebrewPackage] = [:]
+        for package in installed where package.kind == .formula {
+            byName[package.name] = package
+            // Dependency lists name core formulae by their short token.
+            let short = (package.name as NSString).lastPathComponent
+            if byName[short] == nil { byName[short] = package }
+        }
+
+        let visibleIDs = Set(visible.map(\.id))
+        var dependencies: [String: [HomebrewPackage]] = [:]
+        var reached: Set<String> = []
+        var needed: Set<String> = []
+        for root in installed where root.installedOnRequest != false {
+            var seen: Set<String> = [root.id]
+            var found: [HomebrewPackage] = []
+            var queue = root.requires
+            while let next = queue.popLast() {
+                guard let package = byName[next], seen.insert(package.id).inserted else { continue }
+                found.append(package)
+                queue += package.requires
+            }
+            needed.formUnion(found.map(\.id))
+            guard visibleIDs.contains(root.id), !found.isEmpty else { continue }
+            dependencies[root.id] = found.sorted {
+                $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+            }
+            reached.formUnion(found.map(\.id))
+        }
+        let listed = visible.filter {
+            $0.installedOnRequest != false || (needed.contains($0.id) && !reached.contains($0.id))
+        }
+        let hasUpdates: (HomebrewPackage) -> Bool = { package in
+            package.hasUpdateAvailable || dependencies[package.id]?.contains(where: \.hasUpdateAvailable) == true
+        }
+        let rows = listed.filter(hasUpdates) + listed.filter { !hasUpdates($0) }
+        let orphans = visible.filter {
+            $0.installedOnRequest == false && !needed.contains($0.id)
+        }
+        return (rows, dependencies, orphans)
+    }
 }
 
 enum HomebrewPackageOrdering {
@@ -88,6 +228,15 @@ struct HomebrewOperation {
         case upgrade
         case upgradeAll
         case updateHomebrew
+
+        var clearsSelectionOnSuccess: Bool {
+            switch self {
+            case .uninstall:
+                return true
+            case .install, .upgrade, .upgradeAll, .updateHomebrew:
+                return false
+            }
+        }
 
         var runningSystemImage: String {
             switch self {
@@ -125,6 +274,41 @@ enum HomebrewOperationResult: Equatable {
     case needsTerminal
 }
 
+/// Dismissal policy for a finished operation's status card. Issue #566: the
+/// card's timer used to wipe the technical log with it after 6 – 20 seconds;
+/// the log now stays until the next operation or an explicit Clear log, and
+/// only success and cancel cards dismiss themselves on a timer. A failure or
+/// terminal fallback card keeps its reason (and the open-in-terminal action)
+/// visible until then.
+enum HomebrewCompletedOperationCleanup {
+    static func cardDismissalDelay(result: HomebrewOperationResult) -> TimeInterval? {
+        switch result {
+        case .running: return nil
+        case .succeeded: return 8
+        case .cancelled: return 6
+        case .failed, .needsTerminal: return nil
+        }
+    }
+}
+
+enum HomebrewOperationOutput: Equatable {
+    case status(HomebrewOperationStatus)
+    case lastLog(HomebrewOperationStatus)
+
+    // Keep the tail, where brew prints its final result. A cut must not split
+    // a UTF-8 scalar, and the omission mark counts towards the same limit.
+    static let byteLimit = 256 * 1024
+
+    static func retainedText(_ text: String) -> String {
+        let bytes = text.utf8
+        guard bytes.count > byteLimit else { return text }
+        let mark = "…\n"
+        let tail = bytes.suffix(byteLimit - mark.utf8.count)
+            .drop(while: { $0 & 0xc0 == 0x80 })
+        return mark + String(decoding: tail, as: UTF8.self)
+    }
+}
+
 struct HomebrewOperationStatus: Equatable {
     var action: HomebrewOperation.Action
     var package: HomebrewPackage?
@@ -134,6 +318,7 @@ struct HomebrewOperationStatus: Equatable {
     var startedAt: Date
     var finishedAt: Date?
     var lastActivity: String?
+    var fromUninstaller = false
 
     var isActive: Bool {
         result == .running
@@ -154,9 +339,51 @@ struct HomebrewPendingAction {
     }
 }
 
+/// A command handed to the person's own terminal, never a named app: an
+/// executable file with no extension, which macOS types as a Unix executable
+/// and opens with the app the person chose to run those. A `.command` file
+/// would not do, because Terminal keeps that type even on a Mac where another
+/// terminal runs every other script. The file deletes itself as it starts,
+/// then passes the command to the login shell, which reads it in its own
+/// syntax, as it did when Terminal typed it in.
+enum HomebrewTerminalScript {
+    static func contents(command: String, shellPath: String) -> String {
+        let shell = shellPath.isEmpty ? "/bin/sh" : shellPath
+        // csh and tcsh accept -l only as their sole argument. Their interactive
+        // command mode still reads the shell's startup configuration.
+        let name = URL(fileURLWithPath: shell).lastPathComponent
+        let arguments = ["csh", "tcsh"].contains(name) ? "-i -c" : "-l -i -c"
+        return """
+        #!/bin/sh
+        rm -f -- "$0"
+        exec \(HomebrewCommandBuilder.shellQuote(shell)) \(arguments) \(HomebrewCommandBuilder.shellQuote(command))
+
+        """
+    }
+
+    /// Readable and runnable by the person alone, in their own temporary folder.
+    static func write(command: String,
+                      shellPath: String = HomebrewCommandBuilder.currentShellPath,
+                      directory: URL = FileManager.default.temporaryDirectory) throws -> URL {
+        let url = directory.appendingPathComponent("vorssaint-homebrew-\(UUID().uuidString)")
+        let data = Data(contents(command: command, shellPath: shellPath).utf8)
+        guard FileManager.default.createFile(atPath: url.path, contents: data,
+                                             attributes: [.posixPermissions: 0o700]) else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
+        }
+        return url
+    }
+}
+
 enum HomebrewCommandBuilder {
     static let candidatePaths = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
     static let installerCommand = #"/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)""#
+    static var currentShellPath: String {
+        if let shell = getpwuid(getuid())?.pointee.pw_shell {
+            return String(cString: shell)
+        }
+        return ProcessInfo.processInfo.environment["SHELL"] ?? ""
+    }
 
     static func installed(brewPath: String) -> HomebrewCommand {
         HomebrewCommand(executable: brewPath, arguments: ["info", "--json=v2", "--installed"])
@@ -268,15 +495,21 @@ enum HomebrewCommandBuilder {
         return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    static func shellEnvLine(brewPath: String) -> String {
-        #"eval "$(\#(brewPath) shellenv)""#
+    static func shellEnvLine(brewPath: String,
+                             shellPath: String = HomebrewCommandBuilder.currentShellPath) -> String {
+        if URL(fileURLWithPath: shellPath).lastPathComponent == "fish" {
+            return "eval (\(shellQuote(brewPath)) shellenv fish)"
+        }
+        return #"eval "$(\#(shellQuote(brewPath)) shellenv)""#
     }
 
     static func shellProfilePath(homeDirectory: String = NSHomeDirectory(),
-                                 shellPath: String = ProcessInfo.processInfo.environment["SHELL"] ?? "") -> String {
+                                 shellPath: String = HomebrewCommandBuilder.currentShellPath) -> String {
         switch URL(fileURLWithPath: shellPath).lastPathComponent {
         case "bash":
             return "\(homeDirectory)/.bash_profile"
+        case "fish":
+            return "\(homeDirectory)/.config/fish/config.fish"
         case "zsh":
             return "\(homeDirectory)/.zprofile"
         default:
@@ -285,9 +518,10 @@ enum HomebrewCommandBuilder {
     }
 
     static func shellProfilePathsToCheck(homeDirectory: String = NSHomeDirectory(),
-                                         shellPath: String = ProcessInfo.processInfo.environment["SHELL"] ?? "") -> [String] {
+                                         shellPath: String = HomebrewCommandBuilder.currentShellPath) -> [String] {
         let primary = shellProfilePath(homeDirectory: homeDirectory, shellPath: shellPath)
         let common = [
+            "\(homeDirectory)/.config/fish/config.fish",
             "\(homeDirectory)/.zprofile",
             "\(homeDirectory)/.zshrc",
             "\(homeDirectory)/.bash_profile",
@@ -303,16 +537,20 @@ enum HomebrewCommandBuilder {
 
     static func shellConfigCommand(brewPath: String,
                                    homeDirectory: String = NSHomeDirectory(),
-                                   shellPath: String = ProcessInfo.processInfo.environment["SHELL"] ?? "") -> String {
+                                   shellPath: String = HomebrewCommandBuilder.currentShellPath) -> String {
         let profile = shellProfilePath(homeDirectory: homeDirectory, shellPath: shellPath)
-        let line = shellEnvLine(brewPath: brewPath)
-        let brew = shellQuote(brewPath)
-        return [
+        let profileDirectory = URL(fileURLWithPath: profile).deletingLastPathComponent().path
+        let line = shellEnvLine(brewPath: brewPath, shellPath: shellPath)
+        let setup = [
             "PROFILE=\(shellQuote(profile))",
             "LINE=\(shellQuote(line))",
+            "/bin/mkdir -p \(shellQuote(profileDirectory))",
             #"/usr/bin/touch "$PROFILE""#,
             #"if /usr/bin/grep -qxF "$LINE" "$PROFILE" 2>/dev/null; then echo "Homebrew shell setup already exists in $PROFILE"; else { echo; echo "$LINE"; } >> "$PROFILE"; echo "Added Homebrew shell setup to $PROFILE"; fi"#,
-            #"eval "$(\#(brew) shellenv)""#,
+        ].joined(separator: "; ")
+        return [
+            "/bin/sh -c \(shellQuote(setup))",
+            line,
             "brew --version",
         ].joined(separator: "; ")
     }
@@ -367,11 +605,11 @@ enum HomebrewAnalytics {
     static func compactCount(_ count: Int) -> String {
         if count >= 1_000_000 {
             let value = Double(count) / 1_000_000
-            return value >= 10 ? "\(Int(value.rounded()))M" : String(format: "%.1fM", value)
+            return value >= 10 ? "\(Int(value.rounded()))M" : String(format: "%.1fM", locale: MetricFormat.locale, value)
         }
         if count >= 1_000 {
             let value = Double(count) / 1_000
-            return value >= 10 ? "\(Int(value.rounded()))K" : String(format: "%.1fK", value)
+            return value >= 10 ? "\(Int(value.rounded()))K" : String(format: "%.1fK", locale: MetricFormat.locale, value)
         }
         return "\(max(count, 0))"
     }
@@ -427,10 +665,12 @@ enum HomebrewAnalytics {
 }
 
 enum HomebrewProgressParser {
+    private static let percentageRegex = try? NSRegularExpression(pattern: #"([0-9]{1,3}(?:\.[0-9]+)?)%"#)
+    private static let ansiRegex = try? NSRegularExpression(pattern: #"\u001B\[[0-9;?]*[ -/]*[@-~]"#)
+
     static func progressFraction(in output: String) -> Double? {
         var latest: Double?
-        let pattern = #"([0-9]{1,3}(?:\.[0-9]+)?)%"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        guard let regex = percentageRegex else { return nil }
         let range = NSRange(output.startIndex..<output.endIndex, in: output)
         regex.enumerateMatches(in: output, range: range) { match, _, _ in
             guard let match,
@@ -532,7 +772,7 @@ enum HomebrewProgressParser {
     }
 
     private static func stripANSI(_ value: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: #"\u001B\[[0-9;?]*[ -/]*[@-~]"#) else {
+        guard let regex = ansiRegex else {
             return value
         }
         let range = NSRange(value.startIndex..<value.endIndex, in: value)
@@ -602,14 +842,20 @@ enum HomebrewParser {
 
     /// Installed casks with the app bundles they install, so a package token
     /// can be traced back to the app on disk.
-    static func parseInstalledCaskRecords(_ output: String) -> [HomebrewCaskRecord] {
+    static func parseInstalledCaskRecords(_ output: String) throws -> [HomebrewCaskRecord] {
         for json in [output] + balancedJSONObjects(in: output) {
             let data = Data(json.utf8)
             guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let casks = root["casks"] as? [[String: Any]] else { continue }
-            return casks.compactMap(parseCaskRecord)
+            guard casks.allSatisfy({ ($0["installed"] as? String)?.isEmpty == false
+                && $0["artifacts"] is [[String: Any]] }) else {
+                throw HomebrewOwnershipError.unavailable
+            }
+            let records = casks.compactMap(parseCaskRecord)
+            guard records.count == casks.count else { throw HomebrewOwnershipError.unavailable }
+            return records
         }
-        return []
+        throw HomebrewOwnershipError.unavailable
     }
 
     private static func parseCaskRecord(_ item: [String: Any]) -> HomebrewCaskRecord? {
@@ -618,18 +864,41 @@ enum HomebrewParser {
         let displayName = (item["name"] as? [String])?.first(where: { !$0.isEmpty }) ?? token
         let installed = item["installed"] as? String
         var appFileNames: [String] = []
+        var appPaths: [String] = []
         for artifact in (item["artifacts"] as? [Any] ?? []) {
             guard let entry = artifact as? [String: Any],
                   let apps = entry["app"] as? [Any] else { continue }
-            // A cask can rename the bundle it installs, in which case the
-            // entry is [source, {target: name}]; the first string is the
-            // name that lands in the Applications folder.
-            appFileNames += apps.compactMap { $0 as? String }.filter { $0.hasSuffix(".app") }
+            // A package can rename the bundle it installs. Prefer that target
+            // name, then keep the source name as a fallback for older output.
+            var targets: [String] = []
+            var sources: [String] = []
+            if let target = entry["target"] as? String { targets.append(target) }
+            for app in apps {
+                if let source = app as? String {
+                    sources.append(source)
+                } else if let mapping = app as? [String: Any],
+                          let target = mapping["target"] as? String {
+                    targets.append(target)
+                }
+            }
+            for candidate in targets.isEmpty ? sources : targets {
+                let fileName = URL(fileURLWithPath: candidate).lastPathComponent
+                if fileName.hasSuffix(".app"), !appFileNames.contains(fileName) {
+                    appFileNames.append(fileName)
+                }
+            }
+            for candidate in targets + sources where candidate.hasPrefix("/") {
+                let path = URL(fileURLWithPath: candidate).standardizedFileURL.path
+                if path.hasSuffix(".app"), !appPaths.contains(path) {
+                    appPaths.append(path)
+                }
+            }
         }
         return HomebrewCaskRecord(token: token,
                                   displayName: displayName,
                                   installedVersion: installed?.isEmpty == false ? installed : nil,
-                                  appFileNames: appFileNames)
+                                  appFileNames: appFileNames,
+                                  appPaths: appPaths)
     }
 
     static func parseOutdatedJSON(_ data: Data) throws -> [String: HomebrewPackageUpdate] {
@@ -662,16 +931,26 @@ enum HomebrewParser {
     private static func parseFormula(_ item: [String: Any]) -> HomebrewPackage? {
         guard let name = item["name"] as? String,
               HomebrewCommandBuilder.isValidToken(name) else { return nil }
+        let fullName = item["full_name"] as? String
+        let identifier = fullName.flatMap { fullName in
+            HomebrewCommandBuilder.isValidToken(fullName) ? fullName : nil
+        } ?? name
         let installed = item["installed"] as? [[String: Any]] ?? []
         let installedVersions = installed.compactMap { $0["version"] as? String }
         let stable = (item["versions"] as? [String: Any])?["stable"] as? String
+        let onRequestFlags = installed.compactMap { $0["installed_on_request"] as? Bool }
+        let requires = installed
+            .flatMap { $0["runtime_dependencies"] as? [[String: Any]] ?? [] }
+            .compactMap { $0["full_name"] as? String }
         return HomebrewPackage(kind: .formula,
-                               name: name,
-                               displayName: item["full_name"] as? String ?? name,
+                               name: identifier,
+                               displayName: fullName ?? name,
                                desc: item["desc"] as? String,
                                installedVersion: installedVersions.isEmpty ? nil : installedVersions.joined(separator: ", "),
                                stableVersion: stable,
-                               homepage: item["homepage"] as? String)
+                               homepage: item["homepage"] as? String,
+                               installedOnRequest: onRequestFlags.isEmpty ? nil : onRequestFlags.contains(true),
+                               requires: requires)
     }
 
     private static func parseCask(_ item: [String: Any]) -> HomebrewPackage? {
@@ -684,13 +963,15 @@ enum HomebrewParser {
             displayName = token
         }
         let installed = item["installed"] as? String
+        let dependsOn = item["depends_on"] as? [String: Any]
         return HomebrewPackage(kind: .cask,
                                name: token,
                                displayName: displayName,
                                desc: item["desc"] as? String,
                                installedVersion: installed?.isEmpty == false ? installed : nil,
                                stableVersion: item["version"] as? String,
-                               homepage: item["homepage"] as? String)
+                               homepage: item["homepage"] as? String,
+                               requires: dependsOn?["formula"] as? [String] ?? [])
     }
 
     private static func parseOutdatedItem(_ item: [String: Any],

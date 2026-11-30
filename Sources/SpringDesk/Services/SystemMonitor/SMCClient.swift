@@ -88,11 +88,8 @@ final class SMCClient {
     /// Writes only a value encoded in the key's own reported type and size.
     /// Callers cannot change the key metadata or overrun the fixed SMC payload.
     func writeValue(_ value: Double, to key: Key) throws {
-        guard let bytes = SMCValueCodec.encode(
-            value,
-            type: key.dataType,
-            size: Int(key.dataSize)
-        ) else {
+        guard let bytes = SMCValueCodec.encode(value, type: key.dataType,
+                                               size: Int(key.dataSize)) else {
             throw WriteError.unsupportedType
         }
         try writeBytes(bytes, to: key)
@@ -113,25 +110,6 @@ final class SMCClient {
         let (result, output) = invoke(&input)
         guard result == kIOReturnSuccess else { throw WriteError.transport(result) }
         guard output.result == 0 else { throw WriteError.controller(output.result) }
-    }
-
-    /// Writes raw bytes to the key. Requires elevated privileges (root).
-    func writeValue(_ key: Key, bytes: [UInt8]) -> Bool {
-        var input = SMCParamStruct()
-        input.key = key.code
-        input.keyInfo.dataSize = key.dataSize
-        input.data8 = Self.cmdWriteKey
-
-        // Copy the bytes into the SMCParamStruct
-        let count = min(bytes.count, 32)
-        withUnsafeMutableBytes(of: &input.bytes) { buffer in
-            for i in 0..<count {
-                buffer[i] = bytes[i]
-            }
-        }
-
-        guard let out = call(&input) else { return false }
-        return out.result == 0
     }
 
     /// Looks up a single key by its 4-character code, returning its size and type

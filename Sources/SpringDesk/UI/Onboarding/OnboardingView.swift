@@ -35,11 +35,12 @@ struct OnboardingView: View {
         let defaults = UserDefaults.standard
         let selectionWasApplied = defaults.bool(forKey: DefaultsKey.hasOnboarded)
             || defaults.integer(forKey: DefaultsKey.onboardingStep) >= 2
-        let features = selectionWasApplied
-            ? Set(AppFeature.allCases.filter(\.isAvailable))
-            : FeaturePreset.essential.features
+        // Startup has already installed the first-run preset and any features
+        // declared in the settings file. Show the selection Continue will save.
+        let features = Set(AppFeature.allCases.filter(\.isAvailable))
         _selectedFeatures = State(initialValue: features)
-        _selectedPreset = State(initialValue: selectionWasApplied ? nil : .essential)
+        _selectedPreset = State(initialValue: !selectionWasApplied && features == FeaturePreset.essential.features
+            ? .essential : nil)
     }
 
     private var setupPermissions: [AppPermission] {
@@ -237,13 +238,16 @@ private struct PurposeStep: View {
                     .tracking(1)
                 Spacer()
                 Text(String(format: hub.activeCountFormat,
-                            selectedFeatures.count, AppFeature.allCases.count))
+                            selectedFeatures.count, FeatureRuntime.shared.installableCount))
                     .font(.caption)
                     .foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 28)
 
-            LazyVStack(spacing: 14) {
+            // Eager, like the Features hub (#2311, #2642): a lazy stack nested
+            // here re-estimated the cards below the fold on every scroll step
+            // and re-anchored the viewport until the app hung.
+            VStack(spacing: 14) {
                 ForEach(FeatureGroup.allCases, id: \.self) { group in
                     VStack(alignment: .leading, spacing: 7) {
                         Text(groupTitle(group))
@@ -333,12 +337,20 @@ private struct PurposeStep: View {
 
     private func featureCard(_ feature: AppFeature) -> some View {
         let selected = selectedFeatures.contains(feature)
-        return Button {
+        // The picker writes availability through the same runtime gate as the
+        // hub, so a feature this Mac cannot run would silently stay off after
+        // being ticked here. It is shown and refused instead, exactly as the
+        // hub row does it.
+        let blocked = feature.installBlockedReason
+        let card = Button {
             selectedPreset = nil
             if selected {
                 selectedFeatures.remove(feature)
+                if feature == .notch {
+                    selectedFeatures.subtract(AppFeature.dynamicIslandExtensions)
+                }
             } else {
-                selectedFeatures.insert(feature)
+                selectedFeatures.formUnion(feature.initialInstallGroup)
             }
         } label: {
             HStack(spacing: 10) {
@@ -378,8 +390,15 @@ private struct PurposeStep: View {
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(feature.hubTitle(l10n.s, hub: hub)). \(feature.hubDescription(hub))")
+        .disabled(blocked != nil)
+        .opacity(blocked == nil ? 1 : 0.4)
+        .saturation(blocked == nil ? 1 : 0)
+        .accessibilityLabel("\(feature.hubTitle(l10n.s, hub: hub)). \(feature.hubDescription(hub))"
+                            + (blocked.map { ". \($0)" } ?? ""))
         .accessibilityAddTraits(selected ? .isSelected : [])
+        // .help() never fires on a disabled control, so the tooltip sits on a
+        // wrapper outside it, the same way the Features hub row does it.
+        return HStack(spacing: 0) { card }.help(blocked ?? "")
     }
 
     private func groupTitle(_ group: FeatureGroup) -> String {
@@ -390,6 +409,7 @@ private struct PurposeStep: View {
         case .sound: return hub.groupSound
         case .energyDisplay: return hub.groupEnergyDisplay
         case .tools: return hub.groupTools
+        case .dynamicIsland: return FeatureStrings.notch(l10n.language).title
         case .monitor: return hub.groupMonitor
         }
     }
@@ -447,7 +467,7 @@ private struct SelectedPermissionsStep: View {
             .padding(.horizontal, 28)
 
             DisclosureGroup(isExpanded: $showingOtherPermissions) {
-                VStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 14) {
                     PermissionsPortalSections(hub: hub,
                                               visiblePermissions: otherPermissions)
                 }
@@ -482,7 +502,10 @@ private struct SelectedPermissionsStep: View {
         features
             .filter { $0.onboardingPermissions.contains(permission) }
             .map { $0.hubTitle(l10n.s, hub: hub) }
-            .sorted()
+            // Localized: a plain sort orders by Unicode scalar, which throws
+            // every accented name past Z. On the first screen someone sees,
+            // in a language with accents, that reads as a list in no order.
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             .joined(separator: ", ")
     }
 }

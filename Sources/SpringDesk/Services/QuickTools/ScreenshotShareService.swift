@@ -35,6 +35,15 @@ final class ScreenshotShareService: ObservableObject {
         configuration.timeoutIntervalForResource = 90
         configuration.waitsForConnectivity = false
         session = URLSession(configuration: configuration)
+        // An expiry that came due during sleep never triggers its timer: the
+        // deadline below is armed on a clock that stops with the Mac, so a link
+        // that ran out overnight stays listed as live for as long as the Mac
+        // slept. Waking up recomputes and catches the miss.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.refresh() }
+        }
         refresh()
     }
 
@@ -66,6 +75,10 @@ final class ScreenshotShareService: ObservableObject {
 
     func createLink(pngData: Data,
                     duration: ScreenshotShareDuration) async throws -> ScreenshotShareRecord {
+        guard AppFeature.screenshot.isAvailable,
+              UserDefaults.standard.bool(forKey: DefaultsKey.screenshotSharingEnabled) else {
+            throw ScreenshotShareError.unavailable
+        }
         guard !pngData.isEmpty,
               pngData.count <= ScreenshotSharingSupport.maximumUploadBytes,
               pngData.starts(with: [137, 80, 78, 71, 13, 10, 26, 10])
@@ -151,6 +164,7 @@ final class ScreenshotShareService: ObservableObject {
     func copy(_ url: URL) -> Bool {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
+        pasteboard.declareSpringDeskSource()
         return pasteboard.setString(url.absoluteString, forType: .string)
     }
 
@@ -174,12 +188,7 @@ final class ScreenshotShareService: ObservableObject {
     }
 
     private var storageDirectory: URL? {
-        guard let base = FileManager.default.urls(for: .applicationSupportDirectory,
-                                                  in: .userDomainMask).first
-        else { return nil }
-        return base
-            .appendingPathComponent(Bundle.main.bundleIdentifier ?? "io.github.wjddnwjddn1.springdesk",
-                                    isDirectory: true)
+        PrivateFileStore.containerURL?
             .appendingPathComponent("TemporaryScreenshotLinks", isDirectory: true)
     }
 
@@ -200,20 +209,10 @@ final class ScreenshotShareService: ObservableObject {
         guard let directory = storageDirectory else {
             throw ScreenshotShareError.localStorage
         }
-        let manager = FileManager.default
-        do {
-            try manager.createDirectory(at: directory,
-                                        withIntermediateDirectories: true,
-                                        attributes: [.posixPermissions: 0o700])
-            try manager.setAttributes([.posixPermissions: 0o700],
-                                      ofItemAtPath: directory.path)
-            let file = directory.appendingPathComponent("records.json")
-            try encoder.encode(records).write(to: file, options: .atomic)
-            try manager.setAttributes([.posixPermissions: 0o600],
-                                      ofItemAtPath: file.path)
-        } catch {
-            throw ScreenshotShareError.localStorage
-        }
+        guard PrivateFileStore.createDirectory(at: directory),
+              let data = try? encoder.encode(records),
+              PrivateFileStore.write(data, to: directory.appendingPathComponent("records.json"))
+        else { throw ScreenshotShareError.localStorage }
     }
 
     private func normalizedRecords(_ candidates: [ScreenshotShareRecord],

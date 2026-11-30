@@ -11,6 +11,18 @@ import UniformTypeIdentifiers
 /// What the editor view watches. Holds the document, the player and the
 /// filmstrip; every change goes through here so undo has one thing to record.
 final class RecorderEditorModel: ObservableObject, BackdropEditing {
+    enum ExportPhase: Equatable {
+        case saving
+        case compressing
+        case uploading
+    }
+
+    enum ShareFailure: Error {
+        case tooLarge
+        case failed
+        case cancelled
+    }
+
     let take: RecorderTakeStore.Take
     let player: AVPlayer
 
@@ -20,10 +32,13 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     @Published private(set) var thumbnails: [CGImage] = []
     @Published private(set) var isExporting = false
     @Published private(set) var exportProgress: Double = 0
+    @Published private(set) var exportPhase: ExportPhase = .saving
     /// The last file this recording produced. Kept so the editor can hand it
     /// over: a HUD naming a folder is not the same as giving somebody the file.
     @Published private(set) var lastExportedURL: URL?
     @Published private(set) var editPresets: [RecorderEditPreset] = []
+    @Published private(set) var isUpdatingPreset = false
+    @Published private(set) var audioWaveforms: [RecorderAudioSource: [Float]] = [:]
     @Published var document: RecorderEditDocument {
         didSet { documentDidChange(from: oldValue) }
     }
@@ -40,6 +55,7 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
 
     private var timeObserver: Any?
     private var thumbnailTask: Task<Void, Never>?
+    private var waveformTask: Task<Void, Never>?
     private var previewTask: Task<Void, Never>?
     private var compositionTask: Task<Void, Never>?
     private lazy var sourceAsset = AVURLAsset(url: take.videoURL)
@@ -47,6 +63,8 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     @Published private(set) var outputDuration: Double = 0
     private(set) var sourceSize: CGSize = .zero
     private var sourceFrameRate = 60
+    private var audioTrackIDs: [RecorderAudioSource: CMPersistentTrackID] = [:]
+    private(set) var audioSources: Set<RecorderAudioSource> = []
     private(set) var pointerTrack = RecorderPointerTrack()
     private(set) var typingTrack = RecorderTypingTrack()
     /// True when the recording carries a pointer track at all. Without one the
@@ -80,9 +98,10 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
                 gifSize: RecorderSupport.sanitizedGIFSize(
                     defaults.string(forKey: DefaultsKey.recorderGIFSize)).rawValue,
                 gifFrameRate: RecorderSupport.sanitizedGIFFrameRate(
-                    defaults.integer(forKey: DefaultsKey.recorderGIFFrameRate)))
+                    defaults.integer(forKey: DefaultsKey.recorderGIFFrameRate)),
+                zoomEnabled: defaults.bool(forKey: DefaultsKey.recorderAutomaticZoom))
         }
-        player.isMuted = !document.keepsSystemAudio
+        player.isMuted = false
         pointerTrack = RecorderPointerTrack.decoded(try? Data(contentsOf: take.pointerURL))
         typingTrack = RecorderTypingTrack.decoded(try? Data(contentsOf: take.typingURL))
         loadEditPresets()
@@ -96,6 +115,7 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
             player.removeTimeObserver(timeObserver)
         }
         thumbnailTask?.cancel()
+        waveformTask?.cancel()
         previewTask?.cancel()
         compositionTask?.cancel()
     }
@@ -109,10 +129,17 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
             else { return }
             self.duration = max(0, CMTimeGetSeconds(seconds))
             if let track = try? await self.sourceAsset.loadTracks(withMediaType: .video).first {
-                self.sourceSize = (try? await track.load(.naturalSize)) ?? .zero
+                let naturalSize = (try? await track.load(.naturalSize)) ?? .zero
+                let preferredTransform = (try? await track.load(.preferredTransform)) ?? .identity
+                self.sourceSize = RecorderSupport.videoGeometry(
+                    naturalSize: naturalSize,
+                    preferredTransform: preferredTransform).size
                 let rate = (try? await track.load(.nominalFrameRate)) ?? 60
                 self.sourceFrameRate = RecorderSupport.sanitizedFrameRate(Int(rate.rounded()))
             }
+            let audioTracks = await RecorderAudioSource.tracks(in: self.sourceAsset)
+            self.audioSources = Set(audioTracks.keys)
+            self.loadAudioWaveforms(audioTracks)
             self.document = self.document.sanitized(duration: self.duration)
             self.generateZoomsIfNeeded()
             self.loadThumbnails()
@@ -129,16 +156,38 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         let ranges = document.keptRanges(duration: duration)
         let asset = sourceAsset
         compositionTask = Task { @MainActor [weak self] in
-            guard let timeline = await RecorderComposition.build(from: asset,
-                                                                 ranges: ranges,
-                                                                 includesAudio: true),
+            guard let result = await RecorderComposition.build(from: asset,
+                                                               ranges: ranges,
+                                                               includesAudio: true),
                   let self, !Task.isCancelled
             else { return }
-            let item = AVPlayerItem(asset: timeline)
+            let item = AVPlayerItem(asset: result.asset)
+            self.audioTrackIDs = result.audioTrackIDs
+            item.audioMix = RecorderComposition.audioMix(trackIDs: result.audioTrackIDs,
+                                                         document: self.document)
             self.player.replaceCurrentItem(with: item)
-            self.player.isMuted = !self.document.keepsSystemAudio
-            self.outputDuration = CMTimeGetSeconds((try? await timeline.load(.duration)) ?? .zero)
+            self.player.isMuted = false
+            self.outputDuration = CMTimeGetSeconds(result.duration)
             self.rebuildPreview()
+        }
+    }
+
+    private func loadAudioWaveforms(_ tracks: [RecorderAudioSource: AVAssetTrack]) {
+        waveformTask?.cancel()
+        let duration = duration
+        let asset = sourceAsset
+        waveformTask = Task.detached(priority: .utility) { [weak self] in
+            var waveforms: [RecorderAudioSource: [Float]] = [:]
+            for source in RecorderAudioSource.allCases {
+                guard let track = tracks[source], !Task.isCancelled else { continue }
+                waveforms[source] = RecorderAudioWaveform.load(asset: asset,
+                                                               track: track,
+                                                               duration: duration,
+                                                               count: 220)
+            }
+            guard !Task.isCancelled else { return }
+            let result = waveforms
+            await MainActor.run { [weak self] in self?.audioWaveforms = result }
         }
     }
 
@@ -258,19 +307,68 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     }
 
     func toggleSound() {
+        toggleAudio(.system)
+    }
+
+    func toggleAudio(_ source: RecorderAudioSource) {
         var next = document
-        next.keepsSystemAudio.toggle()
+        switch source {
+        case .system: next.keepsSystemAudio.toggle()
+        case .microphone: next.keepsMicrophone.toggle()
+        }
         document = next
-        player.isMuted = !next.keepsSystemAudio
+    }
+
+    func setAudioGain(_ gain: Double, for source: RecorderAudioSource) {
+        var next = document
+        switch source {
+        case .system: next.systemAudioGain = RecorderSupport.sanitizedAudioGain(gain)
+        case .microphone: next.microphoneGain = RecorderSupport.sanitizedAudioGain(gain)
+        }
+        document = next
+    }
+
+    func keepsAudio(_ source: RecorderAudioSource) -> Bool {
+        switch source {
+        case .system: return document.keepsSystemAudio
+        case .microphone: return document.keepsMicrophone
+        }
+    }
+
+    func audioGain(_ source: RecorderAudioSource) -> Double {
+        switch source {
+        case .system: return document.systemAudioGain
+        case .microphone: return document.microphoneGain
+        }
+    }
+
+    func hasAudio(_ source: RecorderAudioSource) -> Bool {
+        audioSources.contains(source)
+    }
+
+    private func applyAudioMix() {
+        player.currentItem?.audioMix = RecorderComposition.audioMix(trackIDs: audioTrackIDs,
+                                                                    document: document)
     }
 
     private func documentDidChange(from previous: RecorderEditDocument) {
+        // Undo, a look or a preset can take the selected zoom away. A
+        // selection left pointing at nothing turns aiming into a click that
+        // does nothing; clearing it also ends aiming and restores the preview.
+        if let selectedZoomID, zoom(selectedZoomID) == nil { self.selectedZoomID = nil }
+        // The same goes for a blur whose area is being drawn.
+        if let selectedBlurID, !document.blurs.contains(where: { $0.id == selectedBlurID }) {
+            self.selectedBlurID = nil
+            endPickingBlurArea()
+        }
         guard !suppressUndo, previous != document else { return }
         undoStack.append(previous)
         redoStack.removeAll()
         persist()
         if previous.affectsTiming(document) {
             rebuildComposition()
+        } else if previous.affectsAudio(document) {
+            applyAudioMix()
         } else if previous.affectsPicture(document) {
             rebuildPreview()
         }
@@ -281,7 +379,9 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     /// Rebuilt after a beat so dragging a slider does not thrash it.
     fileprivate func rebuildPreview() {
         previewTask?.cancel()
-        guard duration > 0, sourceSize.width > 0 else { return }
+        // While an area is being drawn the stage shows the recording as
+        // captured; whatever changed meanwhile is drawn when the drawing ends.
+        guard duration > 0, sourceSize.width > 0, !isPickingBlurArea, !isAimingZoom else { return }
         let document = document
         let track = pointerTrack
         let sourceSize = sourceSize
@@ -333,10 +433,12 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         suppressUndo = true
         document = next
         suppressUndo = false
-        player.isMuted = !next.keepsSystemAudio
+        player.isMuted = false
         persist()
         if previous.affectsTiming(next) {
             rebuildComposition()
+        } else if previous.affectsAudio(next) {
+            applyAudioMix()
         } else if previous.affectsPicture(next) {
             rebuildPreview()
         }
@@ -351,32 +453,89 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     }
 
     func applyPreset(_ preset: RecorderEditPreset) {
+        guard !isUpdatingPreset, duration > 0 else { return }
+        guard let images = preset.images, !images.isEmpty else {
+            finishApplyingPreset(preset)
+            return
+        }
+        isUpdatingPreset = true
+        let store = RecorderPresetImageStore()
+        let take = self.take
+        let duration = self.duration
+        Task { @MainActor [weak self] in
+            let restored = await Task.detached(priority: .userInitiated) {
+                store.restore(images, into: take, duration: duration)
+            }.value
+            guard let self else { return }
+            self.isUpdatingPreset = false
+            guard let restored else {
+                self.reportPresetImageFailure()
+                return
+            }
+            var prepared = preset
+            prepared.images = restored
+            self.finishApplyingPreset(prepared)
+        }
+    }
+
+    private func finishApplyingPreset(_ preset: RecorderEditPreset) {
         document = preset.applying(to: document)
             .restoringAutomaticZooms(clicks: pointerTrack.clicks,
                                      typingTimes: typingTimes,
                                      duration: duration)
             .sanitized(duration: duration)
+        if let selectedImageID, !document.images.contains(where: { $0.id == selectedImageID }) {
+            self.selectedImageID = nil
+        }
     }
 
     func savePreset(named name: String) {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        if let index = editPresets.firstIndex(where: {
-            $0.name.compare(clean, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-        }) {
-            editPresets[index] = RecorderEditPreset(id: editPresets[index].id,
-                                                    name: clean,
-                                                    document: document)
-        } else {
-            editPresets.append(RecorderEditPreset(name: clean, document: document))
-            editPresets = Array(editPresets.suffix(12))
+        guard !clean.isEmpty, !isUpdatingPreset else { return }
+        isUpdatingPreset = true
+        let snapshot = document
+        let store = RecorderPresetImageStore()
+        Task { @MainActor [weak self] in
+            let images = await Task.detached(priority: .userInitiated) {
+                store.capture(snapshot.images)
+            }.value
+            guard let self else {
+                if let images { store.remove(images) }
+                return
+            }
+            self.isUpdatingPreset = false
+            guard let images else {
+                self.reportPresetImageFailure()
+                return
+            }
+            var prepared = snapshot
+            prepared.images = images
+            self.loadEditPresets()
+            if !self.savePreset(named: clean, document: prepared) {
+                store.remove(images)
+                self.reportPresetImageFailure()
+            }
         }
-        persistEditPresets()
+    }
+
+    private func savePreset(named name: String, document: RecorderEditDocument) -> Bool {
+        var presets = editPresets
+        if let index = presets.firstIndex(where: {
+            $0.name.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+        }) {
+            presets[index] = RecorderEditPreset(id: presets[index].id,
+                                                name: name, document: document)
+        } else {
+            presets.append(RecorderEditPreset(name: name, document: document))
+            presets = Array(presets.suffix(12))
+        }
+        return persistEditPresets(presets)
     }
 
     func removePreset(_ preset: RecorderEditPreset) {
-        editPresets.removeAll { $0.id == preset.id }
-        persistEditPresets()
+        guard !isUpdatingPreset else { return }
+        loadEditPresets()
+        _ = persistEditPresets(editPresets.filter { $0.id != preset.id })
     }
 
     private func loadEditPresets() {
@@ -386,9 +545,22 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         editPresets = Array(presets.suffix(12))
     }
 
-    private func persistEditPresets() {
-        guard let data = try? JSONEncoder().encode(editPresets) else { return }
+    private func persistEditPresets(_ presets: [RecorderEditPreset]) -> Bool {
+        guard let data = try? JSONEncoder().encode(presets) else { return false }
         UserDefaults.standard.set(data, forKey: DefaultsKey.recorderEditorPresets)
+        let retainedPaths = Set(presets.flatMap { $0.images ?? [] }.map(\.path))
+        let retiredImages = editPresets.flatMap { $0.images ?? [] }
+            .filter { !retainedPaths.contains($0.path) }
+        editPresets = presets
+        DispatchQueue.global(qos: .utility).async {
+            RecorderPresetImageStore().remove(retiredImages)
+        }
+        return true
+    }
+
+    private func reportPresetImageFailure() {
+        QuickToolHUD.show(icon: "photo",
+                         message: FeatureStrings.recorder(L10n.shared.language).imageImportFailed)
     }
 
     /// The edit lives next to the master, so reopening a recording finds it
@@ -401,12 +573,62 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     /// The size the current preset will write, for THIS recording.
     var exportSize: CGSize {
         guard sourceSize.width > 0 else { return .zero }
+        return exportSize(for: document.resolvedExportFormat, canvas: exportCanvasSize)
+    }
+
+    var exportCanvasSize: CGSize {
+        guard sourceSize.width > 0 else { return .zero }
         let style = document.resolvedBackdrop
         let padding = style.kind == .none ? 0 : style.padding * 0.18
         let canvas = RecorderSupport.canvasSize(source: sourceSize,
                                                 padding: padding,
-                                                aspect: document.resolvedAspect)
+                                                aspect: document.resolvedAspect,
+                                                cropsToAspect: style.kind == .none)
+        return canvas
+    }
+
+    func exportSize(for format: RecorderSupport.ExportFormat, canvas: CGSize) -> CGSize {
+        if format == .gif {
+            return RecorderSupport.gifOutputSize(source: canvas,
+                                                  scalePercent: document.resolvedGIFScalePercent)
+        }
         return RecorderSupport.outputSize(source: canvas, quality: document.resolvedQuality)
+    }
+
+    func setExportFormat(_ format: RecorderSupport.ExportFormat) {
+        guard !isExporting else { return }
+        var next = document
+        next.exportFormat = format.rawValue
+        document = next
+    }
+
+    func setGIFScalePercent(_ percent: Int) {
+        guard !isExporting else { return }
+        var next = document
+        next.gifScalePercent = min(100, max(1, percent))
+        document = next
+    }
+
+    func setGIFFrameRate(_ rate: Int) {
+        guard !isExporting else { return }
+        var next = document
+        next.gifFrameRate = RecorderSupport.sanitizedGIFFrameRate(rate)
+        document = next
+    }
+
+    func beginClipboardPublication() -> RecorderClipboardPublication {
+        let publication = RecorderClipboardPublication()
+        clipboardPublication = publication
+        isExporting = true
+        return publication
+    }
+
+    /// Only the current, uncancelled publication owns the editor's busy state.
+    func completeClipboardPublication(_ publication: RecorderClipboardPublication) -> Bool {
+        guard clipboardPublication === publication, !publication.isCancelled else { return false }
+        clipboardPublication = nil
+        isExporting = false
+        return true
     }
 
     // MARK: - Cutting
@@ -470,7 +692,9 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
 
     // MARK: - Zooms
 
-    @Published var selectedZoomID: UUID?
+    @Published var selectedZoomID: UUID? {
+        didSet { if selectedZoomID != oldValue { endAiming() } }
+    }
     /// A drag is one edit, not one per mouse-moved: the document changes
     /// freely while the finger is down and the whole thing lands on the undo
     /// stack once, when it is let go.
@@ -529,12 +753,9 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     /// including the edit of having deleted them all.
     private func generateZoomsIfNeeded() {
         guard !document.zoomsGenerated, duration > 0 else { return }
-        var next = document
-        next.zoomSegments = RecorderTimeline.generatedSegments(
-            clicks: pointerTrack.clicks,
-            typingTimes: typingTimes,
-            duration: duration,
-            amount: RecorderSupport.sanitizedZoomAmount(document.zoomAmount))
+        var next = document.restoringAutomaticZooms(clicks: pointerTrack.clicks,
+                                                    typingTimes: typingTimes,
+                                                    duration: duration)
         next.zoomsGenerated = true
         suppressUndo = true
         document = next
@@ -558,7 +779,7 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         next.zoomEnabled = true
         next.zoomsGenerated = true
         applyDuringInteraction(next)
-        selectedZoomID = segment.id
+        selectLaneItem(.zoom, id: segment.id)
         commitZoomEdit()
     }
 
@@ -605,6 +826,7 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     /// pointer, which is what an automatic one does.
     func setSelectedZoomFocus(_ focus: CGPoint?) {
         guard let id = selectedZoomID else { return }
+        defer { if focus == nil { endAiming() } }
         beginInteraction()
         var next = document
         next.zoomSegments = next.zoomSegments.map { segment -> RecorderTimeline.ZoomSegment in
@@ -648,31 +870,33 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
 
     /// True while the next click on the picture sets where the selected zoom
     /// looks, instead of playing or pausing.
-    @Published var isAimingZoom = false
+    @Published private(set) var isAimingZoom = false
 
     func beginAiming() {
         guard selectedZoomID != nil else { return }
         pause()
+        endPickingBlurArea()
+        previewTask?.cancel()
+        player.currentItem?.videoComposition = nil
         isAimingZoom = true
+    }
+
+    func endAiming() {
+        guard isAimingZoom else { return }
+        isAimingZoom = false
+        rebuildPreview()
     }
 
     /// A click on the stage, turned into a spot in the recorded area's own
     /// 0...1 space so a later change of shape or quality cannot invalidate it.
     func aim(at location: CGPoint, in viewSize: CGSize) {
-        defer { isAimingZoom = false }
-        guard sourceSize.width > 0, sourceSize.height > 0,
-              viewSize.width > 0, viewSize.height > 0
+        defer { endAiming() }
+        guard let point = RecorderSupport.unitPoint(at: location,
+                                                    in: viewSize,
+                                                    sourceSize: sourceSize),
+              point.x >= 0, point.x <= 1, point.y >= 0, point.y <= 1
         else { return }
-        // The picture is letterboxed inside the stage, so the empty bands on
-        // either side have to come off before the click means anything.
-        let fit = min(viewSize.width / sourceSize.width, viewSize.height / sourceSize.height)
-        let shown = CGSize(width: sourceSize.width * fit, height: sourceSize.height * fit)
-        let originX = (viewSize.width - shown.width) / 2
-        let originY = (viewSize.height - shown.height) / 2
-        let u = (location.x - originX) / shown.width
-        let v = (location.y - originY) / shown.height
-        guard u >= 0, u <= 1, v >= 0, v <= 1 else { return }
-        setSelectedZoomFocus(CGPoint(x: u, y: v))
+        setSelectedZoomFocus(point)
     }
 
     private func beginInteraction() {
@@ -700,13 +924,25 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
 
     // MARK: - Lanes
 
-    /// Both lanes speak the same language to the view, so there is one set of
+    /// Every lane speaks the same language to the view, so there is one set of
     /// gestures to learn and one implementation to keep right.
     @Published var selectedTextID: UUID?
+    @Published var selectedImageID: UUID?
+    @Published var selectedBlurID: UUID?
 
     var selectedText: RecorderTextOverlay? {
         guard let selectedTextID else { return nil }
         return document.texts.first { $0.id == selectedTextID }
+    }
+
+    var selectedImage: RecorderImageOverlay? {
+        guard let selectedImageID else { return nil }
+        return document.images.first { $0.id == selectedImageID }
+    }
+
+    var selectedBlur: RecorderBlurRegion? {
+        guard let selectedBlurID else { return nil }
+        return document.blurs.first { $0.id == selectedBlurID }
     }
 
     func laneItems(_ kind: RecorderZoomLane.Kind) -> [RecorderZoomLane.Item] {
@@ -716,7 +952,8 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
                 RecorderZoomLane.Item(id: $0.id,
                                       start: $0.start,
                                       end: $0.end,
-                                      label: String(format: "%.1fx", $0.amount),
+                                      label: String(format: "%.1f×", locale: MetricFormat.locale,
+                                                    $0.amount),
                                       glyph: $0.followsPointer ? "\u{2197}" : "\u{25C9}")
             }
         case .text:
@@ -727,50 +964,96 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
                                       label: String($0.text.prefix(18)),
                                       glyph: "T")
             }
+        case .image:
+            return document.images.map {
+                RecorderZoomLane.Item(id: $0.id,
+                                      start: $0.start,
+                                      end: $0.end,
+                                      label: String(URL(fileURLWithPath: $0.path)
+                                        .deletingPathExtension().lastPathComponent.prefix(18)),
+                                      glyph: "\u{25A3}")
+            }
+        case .blur:
+            let label = FeatureStrings.recorder(L10n.shared.language).blurLaneLabel
+            return document.blurs.map {
+                RecorderZoomLane.Item(id: $0.id,
+                                      start: $0.start,
+                                      end: $0.end,
+                                      label: label,
+                                      glyph: "\u{25A6}")
+            }
         }
     }
 
     func laneSelection(_ kind: RecorderZoomLane.Kind) -> UUID? {
-        kind == .zoom ? selectedZoomID : selectedTextID
+        switch kind {
+        case .zoom: return selectedZoomID
+        case .text: return selectedTextID
+        case .image: return selectedImageID
+        case .blur: return selectedBlurID
+        }
     }
 
     func selectLaneItem(_ kind: RecorderZoomLane.Kind, id: UUID?) {
         switch kind {
         case .zoom:
             selectedZoomID = id
-            if id != nil { selectedTextID = nil }
         case .text:
             selectedTextID = id
-            if id != nil { selectedZoomID = nil }
+        case .image:
+            selectedImageID = id
+        case .blur:
+            selectedBlurID = id
         }
+        if id != nil {
+            cutSelection = nil
+            if kind != .zoom { selectedZoomID = nil }
+            if kind != .text { selectedTextID = nil }
+            if kind != .image { selectedImageID = nil }
+            if kind != .blur { selectedBlurID = nil }
+        }
+        // Drawing an area belongs to the blur that was selected; once that
+        // selection is gone, so is the drawing.
+        if selectedBlurID == nil { endPickingBlurArea() }
     }
 
     func addLaneItem(_ kind: RecorderZoomLane.Kind, at time: Double) {
         switch kind {
         case .zoom: addZoom(at: time)
         case .text: addText(at: time)
+        case .image: addImage(at: time)
+        case .blur: addBlur(at: time)
         }
     }
 
     func moveLaneItem(_ kind: RecorderZoomLane.Kind, id: UUID, to start: Double) {
         switch kind {
-        case .zoom:
-            moveZoom(id, to: start)
-        case .text:
-            guard let overlay = document.texts.first(where: { $0.id == id }) else { return }
-            beginInteraction()
-            var next = document
-            let span = overlay.duration
-            let clamped = max(0, min(start, duration - span))
-            next.texts = next.texts.map { item -> RecorderTextOverlay in
-                guard item.id == id else { return item }
-                var copy = item
-                copy.start = clamped
-                copy.end = clamped + span
-                return copy
-            }
-            applyDuringInteraction(next)
+        case .zoom: moveZoom(id, to: start)
+        case .text: moveBlock(\.texts, id: id, to: start)
+        case .image: moveBlock(\.images, id: id, to: start)
+        case .blur: moveBlock(\.blurs, id: id, to: start)
         }
+    }
+
+    /// A block keeps its length wherever it is dropped, and never hangs off
+    /// the end of the recording.
+    private func moveBlock<Block: RecorderTimelineBlock>(
+        _ blocks: WritableKeyPath<RecorderEditDocument, [Block]>,
+        id: UUID,
+        to start: Double) {
+        guard let block = document[keyPath: blocks].first(where: { $0.id == id }) else { return }
+        beginInteraction()
+        let span = block.duration
+        let clamped = max(0, min(start, duration - span))
+        var next = document
+        next[keyPath: blocks] = next[keyPath: blocks].map { item -> Block in
+            guard item.id == id else { return item }
+            var copy = item
+            copy.start = clamped
+            copy.end = clamped + span
+            return copy
+        }
+        applyDuringInteraction(next)
     }
 
     func resizeLaneItem(_ kind: RecorderZoomLane.Kind,
@@ -778,29 +1061,41 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
                         edge: RecorderTimeline.Edge,
                         to time: Double) {
         switch kind {
-        case .zoom:
-            resizeZoom(id, edge: edge, to: time)
-        case .text:
-            guard let overlay = document.texts.first(where: { $0.id == id }) else { return }
-            beginInteraction()
-            var next = document
-            next.texts = next.texts.map { item -> RecorderTextOverlay in
-                guard item.id == id else { return item }
-                var copy = item
-                switch edge {
-                case .start: copy.start = max(0, min(time, overlay.end - 0.4))
-                case .end: copy.end = min(duration, max(time, overlay.start + 0.4))
-                }
-                return copy
-            }
-            applyDuringInteraction(next)
+        case .zoom: resizeZoom(id, edge: edge, to: time)
+        case .text: resizeBlock(\.texts, id: id, edge: edge, to: time)
+        case .image: resizeBlock(\.images, id: id, edge: edge, to: time)
+        case .blur: resizeBlock(\.blurs, id: id, edge: edge, to: time)
         }
+    }
+
+    /// Either end can be dragged past the other only until the block would
+    /// stop being a block, which is what keeps a lane grabbable.
+    private func resizeBlock<Block: RecorderTimelineBlock>(
+        _ blocks: WritableKeyPath<RecorderEditDocument, [Block]>,
+        id: UUID,
+        edge: RecorderTimeline.Edge,
+        to time: Double) {
+        guard let block = document[keyPath: blocks].first(where: { $0.id == id }) else { return }
+        beginInteraction()
+        var next = document
+        next[keyPath: blocks] = next[keyPath: blocks].map { item -> Block in
+            guard item.id == id else { return item }
+            var copy = item
+            switch edge {
+            case .start: copy.start = max(0, min(time, block.end - 0.4))
+            case .end: copy.end = min(duration, max(time, block.start + 0.4))
+            }
+            return copy
+        }
+        applyDuringInteraction(next)
     }
 
     func removeSelectedLaneItem(_ kind: RecorderZoomLane.Kind) {
         switch kind {
         case .zoom: removeSelectedZoom()
         case .text: removeSelectedText()
+        case .image: removeSelectedImage()
+        case .blur: removeSelectedBlur()
         }
     }
 
@@ -841,6 +1136,166 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         next.texts.removeAll { $0.id == id }
         applyDuringInteraction(next)
         selectedTextID = nil
+        commitZoomEdit()
+    }
+
+    // MARK: - Image
+
+    /// A picture is picked straight away: an empty block on a lane would say
+    /// nothing, and choosing the file is the first thing anyone does anyway.
+    ///
+    /// It runs to the end of the recording the way a blur does, because a mark
+    /// of your own is normally meant to stay on the whole video.
+    func addImage(at time: Double) {
+        guard duration > 0, let url = Self.chooseImage() else { return }
+        let take = take
+        Task { @MainActor [weak self] in
+            let imported = await Task.detached(priority: .userInitiated) {
+                RecorderTakeStore.shared.importImage(at: url, into: take)
+            }.value
+            guard let self else {
+                if let imported {
+                    try? FileManager.default.removeItem(at: imported.deletingLastPathComponent())
+                }
+                return
+            }
+            guard let imported else {
+                QuickToolHUD.show(icon: "photo",
+                                 message: FeatureStrings.recorder(L10n.shared.language).imageImportFailed)
+                return
+            }
+            self.beginInteraction()
+            let start = max(0, min(time, max(0, self.duration - 0.4)))
+            let overlay = RecorderImageOverlay(path: imported.path, start: start, end: self.duration)
+            var next = self.document
+            next.images.append(overlay)
+            self.applyDuringInteraction(next)
+            self.selectLaneItem(.image, id: overlay.id)
+            self.commitZoomEdit()
+        }
+    }
+
+    /// Only a file the person picked themselves, and only one the system can
+    /// copy into the recording. Decoding happens with the import off the UI thread.
+    private static func chooseImage() -> URL? {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url
+        else { return nil }
+        return url
+    }
+
+    func updateSelectedImage(_ change: (inout RecorderImageOverlay) -> Void) {
+        guard let id = selectedImageID else { return }
+        beginInteraction()
+        var next = document
+        next.images = next.images.map { item -> RecorderImageOverlay in
+            guard item.id == id else { return item }
+            var copy = item
+            change(&copy)
+            return copy
+        }
+        applyDuringInteraction(next)
+    }
+
+    func removeSelectedImage() {
+        guard let id = selectedImageID else { return }
+        beginInteraction()
+        var next = document
+        next.images.removeAll { $0.id == id }
+        applyDuringInteraction(next)
+        selectedImageID = nil
+        commitZoomEdit()
+    }
+
+    // MARK: - Blur
+
+    /// True while a drag on the picture draws the selected blur's area,
+    /// instead of playing or pausing.
+    @Published var isPickingBlurArea = false
+
+    /// A new blur runs to the end of the recording: a name on screen at this
+    /// moment is usually still there later, and a hidden thing that comes
+    /// back is worse than a blur that stayed a beat too long.
+    func addBlur(at time: Double) {
+        guard duration > 0 else { return }
+        beginInteraction()
+        let start = max(0, min(time, max(0, duration - 0.4)))
+        let region = RecorderBlurRegion(start: start, end: duration)
+        var next = document
+        next.blurs.append(region)
+        applyDuringInteraction(next)
+        selectLaneItem(.blur, id: region.id)
+        commitZoomEdit()
+        beginPickingBlurArea()
+    }
+
+    /// Drawing the area happens over the recording as it was captured: no
+    /// zoom, no background, nothing between the drag and the pixels it is
+    /// meant to cover.
+    func beginPickingBlurArea() {
+        guard selectedBlurID != nil else { return }
+        pause()
+        endAiming()
+        previewTask?.cancel()
+        player.currentItem?.videoComposition = nil
+        isPickingBlurArea = true
+    }
+
+    func endPickingBlurArea() {
+        guard isPickingBlurArea else { return }
+        isPickingBlurArea = false
+        rebuildPreview()
+    }
+
+    /// The two corners of a drag on the stage, turned into the recorded
+    /// picture's own space. A drag that leaves the picture is clamped to its
+    /// edge; one too small to be an area leaves the blur where it was.
+    func pickBlurArea(from first: CGPoint, to second: CGPoint, in viewSize: CGSize) {
+        defer { endPickingBlurArea() }
+        guard let id = selectedBlurID,
+              let start = RecorderSupport.unitPoint(at: first, in: viewSize,
+                                                    sourceSize: sourceSize),
+              let end = RecorderSupport.unitPoint(at: second, in: viewSize,
+                                                  sourceSize: sourceSize),
+              let rect = RecorderBlurRegion.normalizedRect(from: start, to: end)
+        else { return }
+        beginInteraction()
+        var next = document
+        next.blurs = next.blurs.map { item -> RecorderBlurRegion in
+            guard item.id == id else { return item }
+            return RecorderBlurRegion(id: item.id, start: item.start, end: item.end, rect: rect,
+                                      strength: item.strength)
+        }
+        applyDuringInteraction(next)
+        commitZoomEdit()
+    }
+
+    func setSelectedBlurStrength(_ strength: Int) {
+        guard let id = selectedBlurID else { return }
+        let level = ScreenshotSupport.BlurStrength.sanitized(strength)
+        guard document.blurs.first(where: { $0.id == id })?.strength != level else { return }
+        beginInteraction()
+        var next = document
+        next.blurs = next.blurs.map { item -> RecorderBlurRegion in
+            guard item.id == id else { return item }
+            var copy = item
+            copy.strength = level
+            return copy
+        }
+        applyDuringInteraction(next)
+    }
+
+    func removeSelectedBlur() {
+        guard let id = selectedBlurID else { return }
+        isPickingBlurArea = false
+        beginInteraction()
+        var next = document
+        next.blurs.removeAll { $0.id == id }
+        applyDuringInteraction(next)
+        selectedBlurID = nil
         commitZoomEdit()
     }
 
@@ -901,6 +1356,8 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     // MARK: - Export
 
     private var exporter: RecorderExporter?
+    private var clipboardPublication: RecorderClipboardPublication?
+    private var shareTask: Task<Void, Never>?
 
     func export(_ output: RecorderExporter.Output,
                 to destination: URL,
@@ -910,6 +1367,7 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         pause()
         isExporting = true
         exportProgress = 0
+        exportPhase = .saving
         let exporter = RecorderExporter()
         self.exporter = exporter
         let document = document
@@ -931,8 +1389,81 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         }
     }
 
+    func share(_ duration: RecordingShareDuration,
+               completion: @escaping (Result<RecordingShareRecord, ShareFailure>) -> Void) {
+        guard !isExporting else { return }
+        pause()
+        isExporting = true
+        exportProgress = 0
+        exportPhase = .compressing
+        let exporter = RecorderExporter()
+        self.exporter = exporter
+        let document = document
+        let take = take
+        shareTask = Task { @MainActor [weak self] in
+            let result = await exporter.exportForSharing(
+                take: take,
+                document: document) { value in
+                    DispatchQueue.main.async { [weak self] in
+                        self?.exportProgress = value
+                    }
+                }
+            guard let self else {
+                result.artifact?.discard()
+                return
+            }
+            if let failure = result.failure {
+                self.finishSharing()
+                switch failure {
+                case .cancelled:
+                    completion(.failure(.cancelled))
+                case .tooLargeForSharing:
+                    completion(.failure(.tooLarge))
+                default:
+                    completion(.failure(.failed))
+                }
+                return
+            }
+            guard let artifact = result.artifact else {
+                self.finishSharing()
+                completion(.failure(.failed))
+                return
+            }
+            if Task.isCancelled {
+                artifact.discard()
+                self.finishSharing()
+                completion(.failure(.cancelled))
+                return
+            }
+            self.exportPhase = .uploading
+            self.exportProgress = 1
+            do {
+                let record = try await RecordingShareService.shared.createLink(
+                    artifact: artifact,
+                    duration: duration)
+                self.finishSharing()
+                completion(.success(record))
+            } catch {
+                self.finishSharing()
+                completion(.failure(Task.isCancelled ? .cancelled : .failed))
+            }
+        }
+    }
+
+    private func finishSharing() {
+        isExporting = false
+        exporter = nil
+        shareTask = nil
+    }
+
     func cancelExport() {
+        if let publication = clipboardPublication {
+            publication.cancel()
+            clipboardPublication = nil
+            isExporting = false
+        }
         exporter?.cancel()
+        shareTask?.cancel()
     }
 }
 
@@ -955,6 +1486,10 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
 
     private var strings: RecorderFeatureStrings {
         FeatureStrings.recorder(L10n.shared.language)
+    }
+
+    private var shareStrings: RecorderShareStrings {
+        FeatureStrings.recorderShare(L10n.shared.language)
     }
 
     init(take: RecorderTakeStore.Take) {
@@ -997,6 +1532,29 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
 
     // MARK: - Actions
 
+    private var selectedExport: RecorderEditorExportSelection {
+        RecorderEditorExportSelection(format: model.document.resolvedExportFormat)
+    }
+
+    func save() {
+        guard !model.isExporting else { return }
+        let selection = selectedExport
+        let destination = ScreenRecorderService.saveDestination(strings: strings,
+                                                                fileExtension: selection.fileExtension)
+        run(selection.output, to: destination)
+    }
+
+    func copySelected() {
+        copySelectedAndDelete(false)
+    }
+
+    private func copySelectedAndDelete(_ deletesRecording: Bool) {
+        switch selectedExport.format {
+        case .video: copyVideoAndDelete(deletesRecording)
+        case .gif: copyGIFAndDelete(deletesRecording)
+        }
+    }
+
     func saveVideo() {
         let destination = ScreenRecorderService.saveDestination(strings: strings,
                                                                 fileExtension: "mp4")
@@ -1009,18 +1567,19 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
         run(.gif, to: destination)
     }
 
-    func saveVideoAs() {
-        guard let window else { return }
+    func saveAs() {
+        guard !model.isExporting, let window else { return }
+        let selection = selectedExport
         let suggested = ScreenRecorderService.saveDestination(strings: strings,
-                                                               fileExtension: "mp4")
+                                                               fileExtension: selection.fileExtension)
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.mpeg4Movie]
+        panel.allowedContentTypes = [selection.contentType]
         panel.canCreateDirectories = true
         panel.directoryURL = suggested.deletingLastPathComponent()
         panel.nameFieldStringValue = suggested.lastPathComponent
         panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
-            self?.run(.video, to: url)
+            self?.run(selection.output, to: url)
         }
     }
 
@@ -1041,12 +1600,57 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
         copyVideoAndDelete(false)
     }
 
+    func copyGIF() {
+        copyGIFAndDelete(false)
+    }
+
+    private func copyGIFAndDelete(_ deletesRecording: Bool) {
+        guard !model.isExporting else { return }
+        guard let destination = copyDestination(fileExtension: "gif") else {
+            QuickToolHUD.show(icon: "record.circle", message: strings.exportFailed)
+            return
+        }
+        run(.gif, to: destination, rememberDestination: false) { [weak self] url in
+            guard let self else { return }
+            let publication = self.model.beginClipboardPublication()
+            // A long recording's GIF takes a while to check, so it goes on
+            // the pasteboard's own lane instead of the main thread.
+            GeneralPasteboardAccess.shared.async({
+                guard !publication.isCancelled else { return false }
+                return RecorderGIFClipboard.publish(fileURL: url) { !publication.isCancelled }
+            }) { [weak self] published in
+                guard let self, self.model.completeClipboardPublication(publication) else { return }
+                self.finishClipboardPublication(published, deletesRecording: deletesRecording)
+            }
+        }
+    }
+
     func copyAndDelete() {
-        copyVideoAndDelete(true)
+        copySelectedAndDelete(true)
+    }
+
+    func share(_ duration: RecordingShareDuration,
+               completion: @escaping (RecordingShareRecord) -> Void) {
+        model.share(duration) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case let .success(record):
+                completion(record)
+            case .failure(.cancelled):
+                break
+            case .failure(.tooLarge):
+                NSSound.beep()
+                QuickToolHUD.show(icon: "link", message: self.shareStrings.tooLarge)
+            case .failure(.failed):
+                NSSound.beep()
+                QuickToolHUD.show(icon: "link", message: self.shareStrings.failed)
+            }
+        }
     }
 
     private func copyVideoAndDelete(_ deletesRecording: Bool) {
-        guard let destination = copyDestination() else {
+        guard !model.isExporting else { return }
+        guard let destination = copyDestination(fileExtension: "mp4") else {
             QuickToolHUD.show(icon: "record.circle", message: strings.exportFailed)
             return
         }
@@ -1054,16 +1658,23 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
             guard let self else { return }
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
-            guard pasteboard.writeObjects([url as NSURL]) else {
-                NSSound.beep()
-                QuickToolHUD.show(icon: "record.circle", message: self.strings.exportFailed)
-                return
-            }
-            QuickToolHUD.show(icon: "doc.on.doc", message: self.strings.copiedHUD)
-            if deletesRecording {
-                self.confirmedClose = true
-                self.window?.close()
-            }
+            let published = pasteboard.writeObjects([url as NSURL])
+            if published { pasteboard.declareSpringDeskSource() }
+            self.finishClipboardPublication(published, deletesRecording: deletesRecording)
+        }
+    }
+
+    private func finishClipboardPublication(_ published: Bool, deletesRecording: Bool) {
+        guard published else {
+            NSSound.beep()
+            QuickToolHUD.show(icon: "record.circle", message: strings.exportFailed)
+            return
+        }
+        exported = true
+        QuickToolHUD.show(icon: "doc.on.doc", message: strings.copiedHUD)
+        if deletesRecording {
+            confirmedClose = true
+            window?.close()
         }
     }
 
@@ -1083,7 +1694,7 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func copyDestination() -> URL? {
+    private func copyDestination(fileExtension: String) -> URL? {
         let manager = FileManager.default
         guard let base = manager.urls(for: .cachesDirectory, in: .userDomainMask).first,
               let bundleID = Bundle.main.bundleIdentifier
@@ -1101,7 +1712,7 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
             }
         }
         let name = ScreenshotSupport.fileName(prefix: strings.fileNamePrefix,
-                                              date: Date(), fileExtension: "mp4")
+                                              date: Date(), fileExtension: fileExtension)
         let unique = ScreenshotSupport.uniqueFileName(name) { candidate in
             manager.fileExists(atPath: folder.appendingPathComponent(candidate).path)
         }
@@ -1119,7 +1730,8 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
             case nil:
                 // The window stays: exports are slow and plural, and a person
                 // who just made a video often wants the GIF of it too.
-                self.exported = true
+                if rememberDestination { self.exported = true }
+                RecentCaptureService.shared.recordRecording(at: destination)
                 if let onSuccess {
                     onSuccess(destination)
                 } else {
@@ -1130,11 +1742,6 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
                 }
             case .cancelled:
                 break
-            case .tooLongForGIF:
-                let seconds = Int(RecorderSupport.maximumGIFSeconds(
-                    fps: self.model.document.resolvedGIFFrameRate))
-                QuickToolHUD.show(icon: "record.circle",
-                                  message: String(format: self.strings.gifTooLongFormat, seconds))
             default:
                 NSSound.beep()
                 QuickToolHUD.show(icon: "record.circle", message: self.strings.exportFailed)
@@ -1205,6 +1812,7 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
                     editorIsKey: window.isKeyWindow)
             else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if self.model.isExporting, Int(event.keyCode) != kVK_Escape { return event }
             let editsText = window.firstResponder is NSTextView
             if editsText,
                !(flags == .command && Int(event.keyCode) == kVK_ANSI_S),
@@ -1214,13 +1822,13 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
             if flags == .command {
                 switch Int(event.keyCode) {
                 case kVK_ANSI_S:
-                    self.saveVideo()
+                    self.save()
                     return nil
                 case kVK_ANSI_Z:
                     self.model.undo()
                     return nil
                 case kVK_ANSI_C:
-                    self.copyVideo()
+                    self.copySelected()
                     return nil
                 default:
                     return event
@@ -1231,7 +1839,7 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
                 return nil
             }
             if flags == [.command, .shift], Int(event.keyCode) == kVK_ANSI_S {
-                self.saveVideoAs()
+                self.saveAs()
                 return nil
             }
             if flags == [.command, .option], Int(event.keyCode) == kVK_ANSI_C {
@@ -1255,6 +1863,18 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
                     self.model.removeSelectedZoom()
                     return nil
                 }
+                if self.model.selectedTextID != nil {
+                    self.model.removeSelectedText()
+                    return nil
+                }
+                if self.model.selectedImageID != nil {
+                    self.model.removeSelectedImage()
+                    return nil
+                }
+                if self.model.selectedBlurID != nil {
+                    self.model.removeSelectedBlur()
+                    return nil
+                }
                 self.discard()
                 return nil
             case kVK_Escape:
@@ -1263,11 +1883,27 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
                     return nil
                 }
                 if self.model.isAimingZoom {
-                    self.model.isAimingZoom = false
+                    self.model.endAiming()
+                    return nil
+                }
+                if self.model.isPickingBlurArea {
+                    self.model.endPickingBlurArea()
                     return nil
                 }
                 if self.model.selectedZoomID != nil {
                     self.model.selectZoom(nil)
+                    return nil
+                }
+                if self.model.selectedTextID != nil {
+                    self.model.selectLaneItem(.text, id: nil)
+                    return nil
+                }
+                if self.model.selectedImageID != nil {
+                    self.model.selectLaneItem(.image, id: nil)
+                    return nil
+                }
+                if self.model.selectedBlurID != nil {
+                    self.model.selectLaneItem(.blur, id: nil)
                     return nil
                 }
                 return event
@@ -1275,5 +1911,35 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
                 return event
             }
         }
+    }
+}
+
+/// A single captured selection keeps a Save As sheet's extension, type and
+/// encoder consistent even if the editor selection later changes.
+struct RecorderEditorExportSelection {
+    let format: RecorderSupport.ExportFormat
+
+    var output: RecorderExporter.Output { format == .gif ? .gif : .video }
+    var fileExtension: String { format == .gif ? "gif" : "mp4" }
+    var contentType: UTType { format == .gif ? .gif : .mpeg4Movie }
+}
+
+/// Cancellation crosses from the editor's main thread to the pasteboard lane.
+/// An AppKit call already in progress may finish, but cannot complete the
+/// cancelled editor operation or interfere with a later export.
+final class RecorderClipboardPublication: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
     }
 }

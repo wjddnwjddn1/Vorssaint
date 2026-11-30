@@ -9,7 +9,10 @@ enum CPUTemperaturePlatform: Equatable {
     case appleM2Family
     case appleM3Family
     case appleM4Family
+    case appleM4ProFamily
+    case appleM4MaxFamily
     case appleM5Family
+    case unmappedAppleSilicon
     case intel
     case generic
 }
@@ -22,11 +25,19 @@ struct CachedSensorReading {
 
 enum TemperatureSensorSelector {
     static let minimumChipTemperature = 10.0
+    static let modelIdentifier = sysctlString("hw.model")
 
+    // The alternate M1 layout was read on a MacBook Pro 13-inch
+    // (MacBookPro17,1) on macOS 27 and reported on a Mac mini (Macmini9,1,
+    // #1353), neither of which carries any key of the original layout.
+    // In contributed idle and load samples, Tp<n>a and Te<n>a tracked the
+    // named pACC/eACC MTR die sensors with the same index. Keep the b, x
+    // and z variants auxiliary; most read above those die sensors.
     private static let appleM1CPUCoreKeys: Set<String> = [
         "Tp09", "Tp0T",
         "Tp01", "Tp05", "Tp0D", "Tp0H",
         "Tp0L", "Tp0P", "Tp0X", "Tp0b",
+        "Tp2a", "Tp3a", "Tp4a", "Tp5a", "Tp7a", "Tp8a", "Tp9a", "Te0a", "Te3a",
     ]
 
     private static let appleM2CPUCoreKeys: Set<String> = [
@@ -48,41 +59,87 @@ enum TemperatureSensorSelector {
         "Tp0V", "Tp0Y", "Tp0b", "Tp0e",
     ]
 
+    // Observed on M4 Pro (Mac16,8) and M4 Max (Mac16,5, 10P + 4E).
+    // These are CPU regions, not a per-core map. Tex keys keep answering
+    // while Tpx keys park. currentPlatform validates the Max configuration.
+    private static let appleM4ProMaxCPUCoreKeys: Set<String> = [
+        "Tex0", "Tex1", "Tex2", "Tex3",
+        "Tpx0", "Tpx1", "Tpx2", "Tpx3", "Tpx4", "Tpx5",
+        "Tpx8", "Tpx9", "TpxA", "TpxB", "TpxC", "TpxD",
+    ]
+
     private static let appleM5CPUCoreKeys: Set<String> = [
         "Tp00", "Tp04", "Tp08", "Tp0C",
         "Tp0G", "Tp0K",
         "Tp0O", "Tp0R", "Tp0U", "Tp0X",
+        "Tp0a", "Tp0d", "Tp0g", "Tp0j",
         "Tp0m", "Tp0p", "Tp0u", "Tp0y",
     ]
 
+    // TC0E and TC0F are PECI-derived and read ~3 °C above actual cores, so keep them auxiliary.
     private static let intelCPUCoreKeys: Set<String> = [
-        "TC0P", "TC0D", "TC0E", "TC0F", "TC0C",
+        "TC0P", "TC0D", "TC0C",
         "TC1C", "TC2C", "TC3C", "TC4C", "TC5C", "TC6C", "TC7C", "TC8C",
+        "TCXC",
     ]
 
     static func platform(brandString: String?) -> CPUTemperaturePlatform {
         let brand = brandString?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if brand.contains("Intel") { return .intel }
+        // Preserve the established Tp/Te reading path for this supported chip
+        // until a verified per-core map is available.
+        if brand == "Apple A18 Pro" { return .generic }
         switch appleSiliconGeneration(in: brand) {
         case 1: return .appleM1Family
         case 2: return .appleM2Family
         case 3: return .appleM3Family
-        case 4: return .appleM4Family
+        case 4: return brand == "Apple M4 Pro" ? .appleM4ProFamily : .appleM4Family
         case 5: return .appleM5Family
-        default: return .generic
+        default: return brand.hasPrefix("Apple ") ? .unmappedAppleSilicon : .generic
         }
     }
 
     static func currentPlatform() -> CPUTemperaturePlatform {
+        guard let brand = sysctlString("machdep.cpu.brand_string") else {
+            return .unmappedAppleSilicon
+        }
+        let identified = platform(brandString: brand)
+        guard brand.trimmingCharacters(in: .whitespacesAndNewlines) == "Apple M4 Max" else {
+            return identified
+        }
+        return platform(brandString: brand,
+                        modelIdentifier: modelIdentifier,
+                        performanceCoreCount: sysctlInteger("hw.perflevel0.physicalcpu"),
+                        efficiencyCoreCount: sysctlInteger("hw.perflevel1.physicalcpu"))
+    }
+
+    /// Only the measured Max configuration opts into the region map. Other
+    /// configurations and incomplete discovery keep the existing M4 readings
+    /// for the display, alerts, and CPU/SoC fan curves.
+    static func platform(brandString: String?, modelIdentifier: String?,
+                         performanceCoreCount: Int?, efficiencyCoreCount: Int?) -> CPUTemperaturePlatform {
+        let identified = platform(brandString: brandString)
+        guard brandString?.trimmingCharacters(in: .whitespacesAndNewlines) == "Apple M4 Max",
+              modelIdentifier == "Mac16,5", performanceCoreCount == 10, efficiencyCoreCount == 4 else {
+            return identified
+        }
+        return .appleM4MaxFamily
+    }
+
+    private static func sysctlString(_ name: String) -> String? {
         var size = 0
-        guard sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0) == 0, size > 0 else {
-            return .intel
-        }
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return nil }
         var buffer = [CChar](repeating: 0, count: size)
-        guard sysctlbyname("machdep.cpu.brand_string", &buffer, &size, nil, 0) == 0 else {
-            return .intel
-        }
-        return platform(brandString: String(cString: buffer))
+        guard sysctlbyname(name, &buffer, &size, nil, 0) == 0 else { return nil }
+        return String(cString: buffer)
+    }
+
+    private static func sysctlInteger(_ name: String) -> Int? {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname(name, &value, &size, nil, 0) == 0,
+              size == MemoryLayout<Int32>.size else { return nil }
+        return Int(value)
     }
 
     static func displayedCPUTemperature(readings: [(key: String, value: Double)],
@@ -94,14 +151,21 @@ enum TemperatureSensorSelector {
         if let value = core.map({ $0.value }).max() {
             return value
         }
+        // Not every Mac carries the sensors its chip generation is mapped to.
+        // One that does not showed the hottest reading of its CPU families
+        // instead, for as long as the app has had this panel, until 3.3.3
+        // restricted the answer to the mapped sensors and left those Macs with
+        // nothing. This is that reading, restored exactly. Fan control is a
+        // separate decision and keeps requiring its own mapped readings.
         return valid.map { $0.value }.max()
     }
 
     static func hasCPUCoreSet(platform: CPUTemperaturePlatform) -> Bool {
         switch platform {
-        case .appleM1Family, .appleM2Family, .appleM3Family, .appleM4Family, .appleM5Family, .intel:
+        case .appleM1Family, .appleM2Family, .appleM3Family, .appleM4Family,
+             .appleM4ProFamily, .appleM4MaxFamily, .appleM5Family, .intel:
             return true
-        case .generic: return false
+        case .unmappedAppleSilicon, .generic: return false
         }
     }
 
@@ -115,13 +179,30 @@ enum TemperatureSensorSelector {
             return appleM3CPUCoreKeys.contains(key)
         case .appleM4Family:
             return appleM4CPUCoreKeys.contains(key)
+        case .appleM4ProFamily, .appleM4MaxFamily:
+            return appleM4ProMaxCPUCoreKeys.contains(key)
         case .appleM5Family:
             return appleM5CPUCoreKeys.contains(key)
         case .intel:
             return intelCPUCoreKeys.contains(key)
-        case .generic:
+        case .unmappedAppleSilicon, .generic:
             return false
         }
+    }
+
+    static func isCPUTemperatureKey(_ key: String,
+                                    platform: CPUTemperaturePlatform) -> Bool {
+        if key.hasPrefix("Tp") || key.hasPrefix("Te") { return true }
+        if platform == .appleM3Family && key.hasPrefix("Tf") { return true }
+        if platform == .intel { return key.hasPrefix("TC") && key != "TCGC" }
+        return false
+    }
+
+    static func isGPUTemperatureKey(_ key: String,
+                                    platform: CPUTemperaturePlatform) -> Bool {
+        if key.hasPrefix("Tg") { return true }
+        if platform == .intel { return key.hasPrefix("TG") || key == "TCGC" }
+        return false
     }
 
     static func stabilizedTemperature(_ reading: Double?,

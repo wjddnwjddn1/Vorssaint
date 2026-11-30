@@ -36,6 +36,7 @@ final class WindowUseTracker {
     private let stateLock = NSLock()
     private var windowHistory: [CGWindowID] = []
     private var appHistory: [pid_t] = []
+    private var focusHistory = WindowFocusHistory()
     /// False from the moment the feature is switched off. The watcher thread is
     /// stopped from the outside and never joined, so without this a callback
     /// already in flight could write a window back into a history that was
@@ -48,14 +49,13 @@ final class WindowUseTracker {
     private var watcherRunLoop: CFRunLoop?
     private var shouldStopWatcher = false
     private var pendingStartAfterStop = false
-    /// Set on the main thread, read by the watcher thread when it retargets.
-    private var requestedPID: pid_t?
     /// Applications running when the feature came on, handed to the watcher.
     private var seedRunningPIDs: Set<pid_t> = []
 
     // Watcher-thread state; never touched from anywhere else.
     private var observer: AXObserver?
     private var observedPID: pid_t?
+    private var retryTimer: CFRunLoopTimer?
     private var keepAliveSource: CFRunLoopSource?
 
     private init() {}
@@ -68,6 +68,29 @@ final class WindowUseTracker {
     /// Most recently used applications, most recent first.
     var apps: [pid_t] { stateLock.withLock { appHistory } }
 
+    var historyRevision: UUID { stateLock.withLock { focusHistory.revision } }
+
+    func frontAppFocus(for pid: pid_t, appPID: pid_t? = nil) -> WindowFocusHistory.FrontAppFocus {
+        stateLock.withLock { focusHistory.frontAppFocus(for: pid, appPID: appPID) }
+    }
+
+    func recordObservedFocus(windowID: CGWindowID, pid: pid_t) {
+        stateLock.withLock {
+            guard recording, let request = focusHistory.current, request.focusPID == pid,
+                  focusHistory.focus(windowID, for: request) else { return }
+            windowHistory = WindowUseOrder.promoting(windowID, in: windowHistory)
+        }
+    }
+
+    func recordDestroyedWindow(_ windowID: CGWindowID) {
+        stateLock.withLock {
+            guard recording else { return }
+            let index = windowHistory.firstIndex(of: windowID)
+            if let index { windowHistory.remove(at: index) }
+            focusHistory.destroyed(windowID, wasRanked: index != nil)
+        }
+    }
+
     /// Rank of an application; one never seen sorts after every known one.
     func rank(of pid: pid_t) -> Int {
         stateLock.withLock { appHistory.firstIndex(of: pid) ?? Int.max }
@@ -77,34 +100,60 @@ final class WindowUseTracker {
     /// second-most-recent window, so a quick repeat toggles straight back.
     /// Applied immediately because the window server's order lags an
     /// activation by a frame or two, and a flick is faster than that.
-    func recordSwitch(to windowID: CGWindowID?, from previous: CGWindowID?) {
+    func recordSwitch(to windowID: CGWindowID?, pid: pid_t, from previous: CGWindowID?, focusPID: pid_t? = nil,
+                      sourceRequest: WindowFocusHistory.Request? = nil) {
         stateLock.withLock {
             guard recording else { return }
+            focusHistory.switched(to: windowID, pid: pid, previous: previous, focusPID: focusPID, sourceRequest: sourceRequest)
             windowHistory = WindowUseOrder.promoting(target: windowID,
                                                      previous: previous,
                                                      in: windowHistory)
         }
     }
 
-    /// Drops what no longer exists and files windows that were never focused,
-    /// using the window server's front-to-back order. Called by the enumerator,
-    /// which already has both lists in hand.
-    func reconcile(existingWindows: Set<CGWindowID>, frontToBack: FrontToBack, running: Set<pid_t>) {
+    /// A grouped switch can commit before the source app's new window is listed.
+    /// Resolve that use at its original position, behind any newer activations.
+    func confirmSwitchSource(_ window: CGWindowID, replacing previous: CGWindowID, for request: WindowFocusHistory.Request) {
         stateLock.withLock {
-            guard recording else { return }
-            windowHistory = WindowUseOrder.reconciled(windowHistory,
-                                                      existing: existingWindows,
-                                                      frontToBack: frontToBack.windows)
-            appHistory = WindowUseOrder.reconciled(appHistory,
-                                                   running: running,
-                                                   frontToBack: frontToBack.apps)
+            guard recording, window != previous, let anchor = windowHistory.firstIndex(of: previous),
+                  focusHistory.focus(window, for: request) else { return }
+            if let position = windowHistory.firstIndex(of: window) {
+                guard position > anchor else { return }
+                windowHistory.remove(at: position)
+            }
+            windowHistory.insert(window, at: anchor)
+            if windowHistory.count > WindowUseOrder.limit { windowHistory.removeLast() }
         }
     }
 
-    private func promote(window windowID: CGWindowID) {
+    /// Drops what no longer exists and files windows that were never focused,
+    /// using the window server's front-to-back order. Called by the enumerator,
+    /// which already has both lists in hand.
+    func reconcile(existingWindows: Set<CGWindowID>, frontToBack: FrontToBack,
+                   running: Set<pid_t>, revision: UUID) {
         stateLock.withLock {
             guard recording else { return }
-            windowHistory = WindowUseOrder.promoting(windowID, in: windowHistory)
+            // The window set belongs to the query that captured `revision`.
+            // Focus recorded while that query ran bumps the revision, and
+            // must not lose the window MRU that recording promoted. A matching
+            // revision is the only proof the set is still current.
+            if focusHistory.revision == revision {
+                windowHistory = WindowUseOrder.reconciled(windowHistory,
+                                                          existing: existingWindows,
+                                                          frontToBack: frontToBack.windows)
+                appHistory = WindowUseOrder.reconciled(appHistory,
+                                                       running: running,
+                                                       frontToBack: frontToBack.apps)
+            }
+            focusHistory.reconcile(windows: existingWindows, revision: revision)
+        }
+    }
+
+    func order(_ entries: [WindowUseOrder.Entry], frontToBack: [CGWindowID]) -> [Int] {
+        stateLock.withLock {
+            let baseline = WindowUseOrder.order(entries, windowHistory: windowHistory,
+                                                appHistory: appHistory, frontToBack: frontToBack)
+            return focusHistory.order(entries, baseline: baseline)
         }
     }
 
@@ -143,7 +192,7 @@ final class WindowUseTracker {
                            name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         if let front = NSWorkspace.shared.frontmostApplication {
             promote(app: front.processIdentifier)
-            lifecycleLock.withLock { requestedPID = front.processIdentifier }
+            stateLock.withLock { _ = focusHistory.activate(front.processIdentifier) }
         }
         startWatcher()
     }
@@ -155,6 +204,7 @@ final class WindowUseTracker {
             recording = false
             windowHistory.removeAll()
             appHistory.removeAll()
+            focusHistory = WindowFocusHistory()
         }
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         stopWatcher()
@@ -167,17 +217,28 @@ final class WindowUseTracker {
     @objc private func appActivated(_ note: Notification) {
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
         let pid = app.processIdentifier
+        // Our own activation during a handoff is `ActivationHandoff`
+        // self-activating on the way out; ranking it would put SpringDesk ahead
+        // of the app the user left. Every other activation of SpringDesk, the
+        // Dock icon and its own windows included, is a real use and is kept.
+        let own = pid == ProcessInfo.processInfo.processIdentifier && ActivationHandoff.isHandingOff
         // The application half is exact and free, so it lands right away; the
         // window half needs Accessibility and happens on the watcher thread.
-        promote(app: pid)
-        lifecycleLock.withLock { requestedPID = pid }
-        performOnWatcher { [weak self] in self?.retargetObserver() }
+        let request = stateLock.withLock { () -> WindowFocusHistory.Request? in
+            guard recording else { return nil }
+            if !own { appHistory = WindowUseOrder.promoting(pid, in: appHistory) }
+            return focusHistory.activate(pid, recording: !own)
+        }
+        performOnWatcher { [weak self] in self?.retargetObserver(request: request) }
     }
 
     @objc private func appTerminated(_ note: Notification) {
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
         let pid = app.processIdentifier
-        stateLock.withLock { appHistory.removeAll { $0 == pid } }
+        stateLock.withLock {
+            appHistory.removeAll { $0 == pid }
+            focusHistory.terminated(pid)
+        }
     }
 
     // MARK: - Watcher thread
@@ -203,7 +264,6 @@ final class WindowUseTracker {
         let snapshot = lifecycleLock.withLock { () -> (runLoop: CFRunLoop?, threadExists: Bool) in
             shouldStopWatcher = true
             pendingStartAfterStop = false
-            requestedPID = nil
             return (watcherRunLoop, watcherThread != nil)
         }
         if let runLoop = snapshot.runLoop {
@@ -220,10 +280,14 @@ final class WindowUseTracker {
         }
     }
 
-    private func performOnWatcher(_ work: @escaping () -> Void) {
-        guard let runLoop = lifecycleLock.withLock({ watcherRunLoop }) else { return }
+    /// Hands work to the watcher's run loop. The result says whether the work
+    /// was handed over at all: a watcher that is not running drops it.
+    @discardableResult
+    private func performOnWatcher(_ work: @escaping () -> Void) -> Bool {
+        guard let runLoop = lifecycleLock.withLock({ watcherRunLoop }) else { return false }
         CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue, work)
         CFRunLoopWakeUp(runLoop)
+        return true
     }
 
     private func runWatcher() {
@@ -242,13 +306,14 @@ final class WindowUseTracker {
             }
 
             seedFromWindowServer()
-            retargetObserver()
+            retargetObserver(request: stateLock.withLock { focusHistory.current })
 
             while !lifecycleLock.withLock({ shouldStopWatcher }) {
                 CFRunLoopRun()
             }
 
-            detachObserver()
+            cancelRetry(reason: "watcher_shutdown")
+            detachObserver(reason: "watcher_shutdown")
             if let source = keepAliveSource {
                 CFRunLoopRemoveSource(runLoop, source, .defaultMode)
                 keepAliveSource = nil
@@ -268,9 +333,10 @@ final class WindowUseTracker {
     /// First history of the session: the window server's front-to-back order is
     /// the only account of what was used before the app was even running.
     private func seedFromWindowServer() {
+        let revision = historyRevision
         reconcile(existingWindows: Set(Self.allWindows()),
                   frontToBack: Self.frontToBack(),
-                  running: lifecycleLock.withLock { seedRunningPIDs })
+                  running: lifecycleLock.withLock { seedRunningPIDs }, revision: revision)
     }
 
     // MARK: - Accessibility observation (watcher thread only)
@@ -279,71 +345,122 @@ final class WindowUseTracker {
     /// activation being posted solely inside the application that already has
     /// the keyboard, so one observer at a time covers every case the
     /// activation notifications miss — for the cost of a single one.
-    private func retargetObserver() {
-        guard !lifecycleLock.withLock({ shouldStopWatcher }) else { return }
-        guard let pid = lifecycleLock.withLock({ requestedPID }) else { return }
-        guard pid != observedPID else {
-            readFocusedWindow(of: pid)
+    ///
+    /// Every step of the chain is measured on its own, so a late observation
+    /// can be told apart into a late dispatch, a slow teardown of the old
+    /// observer and a slow registration of the new one.
+    private func retargetObserver(request: WindowFocusHistory.Request?, attempt: Int = 0) {
+        // The same two guards as before, in the same order and with the same
+        // number of lock round trips: the second one is not read at all when
+        // the watcher is already stopping.
+        let watcherStopping = lifecycleLock.withLock { shouldStopWatcher }
+        let requestIsCurrent: Bool = watcherStopping ? false : stateLock.withLock { recording && focusHistory.current == request }
+        guard !watcherStopping, requestIsCurrent else {
             return
         }
-        detachObserver()
-        guard AXIsProcessTrusted() else { return }
+        cancelRetry(reason: "retarget")
+        detachObserver(reason: "retarget")
+        guard let request else {
+            return
+        }
+        let trusted = AXIsProcessTrusted()
+        guard trusted else {
+            return
+        }
+        let pid = request.focusPID
 
         var created: AXObserver?
-        guard AXObserverCreate(pid, Self.focusCallback, &created) == .success, let created else { return }
         let application = AXUIElementCreateApplication(pid)
         // Without this, an unresponsive application holds the install for its
         // full default timeout, on this thread, once per switch.
         AXUIElementSetMessagingTimeout(application, Self.messagingTimeout)
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
-        for notification in [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification] {
-            _ = AXObserverAddNotification(created, application, notification as CFString, refcon)
+        var needsRetry = false
+        let createResult = AXObserverCreate(pid, Self.focusCallback, &created)
+        if createResult == .success, let created {
+            let refcon = Unmanaged.passUnretained(self).toOpaque()
+            for notification in [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification] {
+                let result = AXObserverAddNotification(created, application, notification as CFString, refcon)
+                if result != .success && result != .notificationUnsupported {
+                    needsRetry = true
+                }
+            }
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(created), .defaultMode)
+            observer = created
+            observedPID = pid
+        } else {
+            needsRetry = true
         }
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(created), .defaultMode)
-        observer = created
-        observedPID = pid
 
         // Activation itself posts no focus change, so the window the app came
         // back to has to be asked for once. Any change that races this arrives
         // through the observer, which is already installed.
-        readFocusedWindow(of: pid)
+        let foundFocus = readFocusedWindow(for: request)
+        if needsRetry || !foundFocus {
+            scheduleRetry(request, attempt: attempt)
+        }
     }
 
-    private func detachObserver() {
-        guard let observer else { return }
-        CFRunLoopRemoveSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(observer), .defaultMode)
-        if let observedPID {
-            let application = AXUIElementCreateApplication(observedPID)
-            AXUIElementSetMessagingTimeout(application, Self.messagingTimeout)
-            for notification in [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification] {
-                _ = AXObserverRemoveNotification(observer, application, notification as CFString)
-            }
+    private func cancelRetry(reason: String = "retarget") {
+        if let retryTimer { CFRunLoopTimerInvalidate(retryTimer) }
+        retryTimer = nil
+    }
+
+    private func scheduleRetry(_ request: WindowFocusHistory.Request, attempt: Int, reason: String = "") {
+        // A launch may not yet serve AX. Three one-shot retries, no idle polling.
+        // The request is not read at all once the attempts are used up.
+        let withinLimit = attempt < 3
+        let requestIsCurrent: Bool = withinLimit ? stateLock.withLock({ recording && focusHistory.current == request }) : false
+        guard withinLimit, requestIsCurrent else {
+            return
         }
+        let deadline = CFAbsoluteTimeGetCurrent() + 0.2 * Double(attempt + 1)
+        let timer = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault, deadline, 0, 0, 0) { [weak self] _ in
+            self?.retargetObserver(request: request, attempt: attempt + 1)
+        }
+        retryTimer = timer
+        CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, .defaultMode)
+    }
+
+    private func detachObserver(reason: String = "retarget") {
+        guard let observer else {
+            return
+        }
+        CFRunLoopRemoveSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        // This observer is being destroyed, not kept with fewer subscriptions.
+        // Drop it only after detaching its source on this watcher runloop;
+        // per-notification Remove would add synchronous remote AX round trips.
         self.observer = nil
         observedPID = nil
     }
 
-    private func readFocusedWindow(of pid: pid_t) {
-        guard AXIsProcessTrusted() else { return }
-        let application = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(application, Self.messagingTimeout)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(application, kAXFocusedWindowAttribute as CFString, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXUIElementGetTypeID()
-        else { return }
-        // A misbehaving app can answer with something that is not an element.
-        let window = value as! AXUIElement
-        guard let windowID = AXWindowResolver.windowID(for: window) else { return }
-        promote(window: windowID)
+    private func readFocusedWindow(for request: WindowFocusHistory.Request) -> Bool {
+        guard stateLock.withLock({ recording && focusHistory.beginFocusRead(for: request) }) else { return false }
+        let windowID = WindowActivator.focusedWindowID(for: request.focusPID)
+        return stateLock.withLock {
+            guard recording, focusHistory.finishFocusRead(windowID, for: request), let windowID else { return false }
+            windowHistory = WindowUseOrder.promoting(windowID, in: windowHistory)
+            return true
+        }
     }
 
     /// C callback: no captures, so the tracker travels in the refcon.
-    private static let focusCallback: AXObserverCallback = { _, element, _, refcon in
+    private static let focusCallback: AXObserverCallback = { observer, _, notification, refcon in
         guard let refcon else { return }
         let tracker = Unmanaged<WindowUseTracker>.fromOpaque(refcon).takeUnretainedValue()
-        guard let windowID = AXWindowResolver.windowID(for: element) else { return }
-        tracker.promote(window: windowID)
+        // The same guards as before, in the same order: the history is not
+        // read at all unless the observer that fired is the live one.
+        let active = tracker.observer
+        let observerMatches = active.map { CFEqual($0, observer) } ?? false
+        let current = (active != nil && observerMatches)
+            ? tracker.stateLock.withLock({ tracker.focusHistory.current })
+            : nil
+        let pidMatches = current.map { $0.focusPID == tracker.observedPID } ?? false
+        guard let request = current, pidMatches else {
+            return
+        }
+        // Main-window notifications may name a window that does not have focus.
+        // Read actual focus and reject replies from an older activation.
+        _ = tracker.readFocusedWindow(for: request)
     }
 
     // MARK: - Window server

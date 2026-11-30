@@ -6,46 +6,47 @@ import SwiftUI
 /// Which per-app breakdown is expanded in the System section.
 enum BreakdownKind {
     case cpu, gpu, memory, energy, network
+
+    func processRefreshInterval(configuredMonitorInterval: Int) -> TimeInterval {
+        switch self {
+        case .cpu, .gpu, .energy:
+            return TimeInterval(Defaults.sanitizedMonitorInterval(configuredMonitorInterval))
+        case .memory, .network:
+            return 4
+        }
+    }
 }
 
 /// The "System" section of the panel: component temperatures, hardware usage
 /// and memory pressure, only the readings that matter, presented cleanly.
-/// Tapping CPU, GPU, Battery or Memory expands the top consumers of that resource.
+/// Tapping CPU, GPU or Memory expands the top consumers of that resource;
+/// CPU also shows the load of each core.
 struct SystemSection: View {
     @ObservedObject private var l10n = L10n.shared
     @ObservedObject private var monitor = SystemMonitor.shared
     @Environment(\.colorScheme) private var colorScheme
     var collapsible = true
+    let showConnectedDevices: () -> Void
     @State private var expanded: BreakdownKind?
     @State private var alertsExpanded = false
+    @State private var cpuAppsExpanded = true
     @State private var breakdownRows: [ProcessUsage] = []
     @State private var breakdownIsLoading = false
     @State private var lastBreakdownRefresh = Date.distantPast
     private let breakdownLimit = 15
+    @AppStorage(DefaultsKey.monitorInterval) private var monitorInterval = 2
     @AppStorage(DefaultsKey.monitorGraphCPU) private var graphCPU = true
     @AppStorage(DefaultsKey.monitorGraphGPU) private var graphGPU = true
     @AppStorage(DefaultsKey.monitorGraphMemory) private var graphMemory = true
-    @AppStorage(DefaultsKey.monitorGraphBattery) private var graphBattery = true
     @AppStorage(DefaultsKey.temperatureUnit) private var temperatureUnit = TemperatureUnit.celsius.rawValue
-    @AppStorage(DefaultsKey.menuBarCPU) private var menuBarCPU = false
-    @AppStorage(DefaultsKey.menuBarGPU) private var menuBarGPU = false
-    @AppStorage(DefaultsKey.menuBarMemory) private var menuBarMemory = false
-    @AppStorage(DefaultsKey.menuBarCPUTemperature) private var menuBarCPUTemperature = false
-    @AppStorage(DefaultsKey.menuBarGPUTemperature) private var menuBarGPUTemperature = false
-    @AppStorage(DefaultsKey.menuBarBatteryTemperature) private var menuBarBatteryTemperature = false
-    @AppStorage(DefaultsKey.menuBarNetwork) private var menuBarNetwork = false
-    @AppStorage(DefaultsKey.menuBarBattery) private var menuBarBattery = false
-    @AppStorage(DefaultsKey.menuBarBatteryTime) private var menuBarBatteryTime = false
-    @AppStorage(DefaultsKey.menuBarPeripheralBattery) private var menuBarPeripheralBattery = false
-    @AppStorage(DefaultsKey.menuBarPower) private var menuBarPower = false
-    @AppStorage(DefaultsKey.menuBarSeparateMetrics) private var separateMenuBarMetrics = false
     @AppStorage(DefaultsKey.monitorSysTemps) private var sysTemps = true
     @AppStorage(DefaultsKey.monitorSysCPU) private var sysCPU = true
+    @AppStorage(DefaultsKey.monitorSysCPUCores) private var sysCPUCores = true
     @AppStorage(DefaultsKey.monitorSysGPU) private var sysGPU = true
-    @AppStorage(DefaultsKey.monitorSysBattery) private var sysBattery = true
     @AppStorage(DefaultsKey.monitorSysMemory) private var sysMemory = true
     @AppStorage(DefaultsKey.monitorSysAlerts) private var sysAlerts = true
     @AppStorage(DefaultsKey.monitorSysUptime) private var sysUptime = true
+    @AppStorage(DefaultsKey.monitorSysConnectedDevices) private var sysConnectedDevices = true
     @AppStorage(DefaultsKey.panelSystemOrder) private var systemOrderRaw = ""
     @State private var draggingBlock: Block?
 
@@ -55,12 +56,6 @@ struct SystemSection: View {
                      resetAction: resetPanelDefaults) { editing in
             VStack(alignment: .leading, spacing: 10) {
                 let currentBlocks = blocks(editing: editing)
-                if hasMenuBarMetric {
-                    menuBarMetricModeControl
-                    if !currentBlocks.isEmpty {
-                        Divider()
-                    }
-                }
                 ForEach(Array(currentBlocks.enumerated()), id: \.element) { index, block in
                     if index > 0 { Divider() }
                     PanelReorderableItem(item: block,
@@ -80,9 +75,11 @@ struct SystemSection: View {
             .panelCard()
         }
         .onReceive(monitor.$snapshot) { _ in
-            // The breakdown forks `ps` (and walks IORegistry for GPU), so refresh it
-            // at most every ~4 s while expanded instead of on every ~2 s snapshot.
-            guard expanded != nil, Date().timeIntervalSince(lastBreakdownRefresh) > 4 else { return }
+            guard let kind = expanded,
+                  Date().timeIntervalSince(lastBreakdownRefresh) >= kind.processRefreshInterval(
+                      configuredMonitorInterval: monitorInterval
+                  ) * 0.8
+            else { return }
             refreshBreakdown()
         }
         .onDisappear {
@@ -92,49 +89,18 @@ struct SystemSection: View {
         }
     }
 
-    private var menuBarMetricModeControl: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Toggle(l10n.s.monitorSeparateMenuBarMetrics, isOn: $separateMenuBarMetrics)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 11.5, weight: .medium))
-            Text(l10n.s.monitorSeparateMenuBarMetricsCaption)
-                .font(.system(size: 9.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private var hasMenuBarMetric: Bool {
-        menuBarCPU ||
-        menuBarGPU ||
-        menuBarMemory ||
-        menuBarCPUTemperature ||
-        menuBarGPUTemperature ||
-        (batteryAvailable && menuBarBatteryTemperature) ||
-        menuBarNetwork ||
-        (batteryAvailable && menuBarBattery) ||
-        (batteryAvailable && menuBarBatteryTime) ||
-        menuBarPeripheralBattery ||
-        menuBarPower
-    }
-
     /// Card subsections, in order, filtered by the per-item toggles (and whether a
     /// battery exists). Drives divider interleaving so only rendered blocks get one.
-    private enum Block: String, PanelOrderItem { case temps, usage, memory, alerts, uptime }
+    private enum Block: String, PanelOrderItem { case temps, usage, memory, alerts, uptime, connectedDevices }
 
     // Hub availability per metric family: an unavailable metric leaves the
     // card entirely, including the edit-mode hidden rows.
     private var cpuAvailable: Bool { AppFeature.monitorCPU.isAvailable }
     private var gpuAvailable: Bool { AppFeature.monitorGPU.isAvailable }
     private var memoryAvailable: Bool { AppFeature.monitorMemory.isAvailable }
-    private var powerAvailable: Bool { AppFeature.monitorPower.isAvailable }
-    private var batteryAvailable: Bool {
-        powerAvailable && PowerSampler.hasInternalBattery
-    }
 
     private var usageVisible: Bool {
         (sysCPU && cpuAvailable) || (sysGPU && gpuAvailable)
-            || (sysBattery && batteryAvailable && monitor.snapshot.power?.chargePercent != nil)
     }
 
     private var visibleBlocks: [Block] {
@@ -147,8 +113,9 @@ struct SystemSection: View {
 
     private func isBlockAvailable(_ block: Block) -> Bool {
         switch block {
-        case .temps, .usage: return cpuAvailable || gpuAvailable || batteryAvailable
+        case .temps, .usage: return cpuAvailable || gpuAvailable
         case .memory: return memoryAvailable
+        case .connectedDevices: return AppFeature.connectedDevices.isAvailable
         case .alerts, .uptime: return true
         }
     }
@@ -175,6 +142,7 @@ struct SystemSection: View {
         case .memory: return sysMemory
         case .alerts: return sysAlerts
         case .uptime: return sysUptime
+        case .connectedDevices: return sysConnectedDevices
         }
     }
 
@@ -183,11 +151,12 @@ struct SystemSection: View {
         systemOrderRaw = ""
         sysTemps = true
         sysCPU = true
+        sysCPUCores = true
         sysGPU = true
-        sysBattery = true
         sysMemory = true
         sysAlerts = true
         sysUptime = true
+        sysConnectedDevices = true
     }
 
     @ViewBuilder
@@ -198,6 +167,52 @@ struct SystemSection: View {
         case .memory: memoryRows(editing: editing)
         case .alerts: alertRows(editing: editing)
         case .uptime: uptimeRow(editing: editing)
+        case .connectedDevices: connectedDevicesRow(editing: editing)
+        }
+    }
+
+    // MARK: Connected devices
+
+    /// Opens the device list. While editing it is only a row to reorder or
+    /// hide, like the usage rows, so a drag cannot open the detail.
+    @ViewBuilder
+    private func connectedDevicesRow(editing: Bool) -> some View {
+        let strings = FeatureStrings.connectedDevices(l10n.language)
+        if !sysConnectedDevices {
+            PanelHiddenItemRow(title: strings.title, systemImage: "cable.connector",
+                               isVisible: $sysConnectedDevices)
+        } else if editing {
+            connectedDevicesRowContent(title: strings.title, isInteractive: false) {
+                PanelInlineHideButton(isVisible: $sysConnectedDevices)
+            }
+        } else {
+            Button(action: showConnectedDevices) {
+                connectedDevicesRowContent(title: strings.title, isInteractive: true) {
+                    EmptyView()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(strings.title)
+            .accessibilityValue(strings.formattedCount(monitor.snapshot.connectedDevices.count))
+        }
+    }
+
+    private func connectedDevicesRowContent<Trailing: View>(title: String, isInteractive: Bool,
+                                                             @ViewBuilder trailing: () -> Trailing) -> some View {
+        HStack(spacing: 8) {
+            Label(title, systemImage: "cable.connector")
+                .font(.system(size: 11, weight: .medium))
+            Spacer(minLength: 0)
+            Text("\(monitor.snapshot.connectedDevices.count)")
+                .font(.system(size: 11, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .opacity(isInteractive ? 1 : 0.35)
+            trailing()
         }
     }
 
@@ -215,12 +230,29 @@ struct SystemSection: View {
         }
     }
 
+    /// Opening the folded CPU apps list starts from the same recent reading
+    /// expanding a row does, not from rows kept while it was folded.
+    private func toggleCPUApps() {
+        cpuAppsExpanded.toggle()
+        if cpuAppsExpanded {
+            breakdownRows = ProcessUsageService.shared.cachedTop(.cpu, limit: breakdownLimit) ?? []
+        }
+        refreshBreakdown()
+    }
+
     private func refreshBreakdown() {
-        guard let kind = expanded else { return }
+        guard let kind = expanded, kind != .cpu || !sysCPUCores || cpuAppsExpanded else { return }
         lastBreakdownRefresh = Date()
         breakdownIsLoading = breakdownRows.isEmpty
+        let sampleInterval = percentageSampleInterval
+        let cpuPercentage = monitor.snapshot.cpuUsage.map { $0 * 100 }
+        let gpuPercentage = monitor.snapshot.gpuUsage.map { $0 * 100 }
         DispatchQueue.global(qos: .utility).async {
-            let rows = ProcessUsageService.shared.top(kind, limit: breakdownLimit)
+            let rows = ProcessUsageService.shared.top(kind,
+                                                      limit: breakdownLimit,
+                                                      sampleInterval: sampleInterval,
+                                                      cpuPercentage: cpuPercentage,
+                                                      gpuPercentage: gpuPercentage)
             DispatchQueue.main.async {
                 guard expanded == kind else { return }
                 breakdownIsLoading = false
@@ -231,22 +263,19 @@ struct SystemSection: View {
         }
     }
 
+    private var percentageSampleInterval: TimeInterval {
+        TimeInterval(Defaults.sanitizedMonitorInterval(monitorInterval))
+    }
+
     @ViewBuilder
     private func breakdownList(for kind: BreakdownKind) -> some View {
         if expanded == kind {
             VStack(alignment: .leading, spacing: 4) {
                 if breakdownRows.isEmpty {
-                    if breakdownIsLoading {
-                        Text(l10n.s.breakdownMeasuring)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.tertiary)
-                            .padding(.leading, 38)
-                    } else if kind == .energy {
-                        Text(l10n.s.energyAppsIdle)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.tertiary)
-                            .padding(.leading, 38)
-                    }
+                    Text(breakdownIsLoading ? l10n.s.breakdownMeasuring : emptyBreakdownText(for: kind))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                        .padding(.leading, 38)
                 } else {
                     ForEach(breakdownRows) { row in
                         ProcessUsageRow(row: row,
@@ -259,8 +288,13 @@ struct SystemSection: View {
         }
     }
 
+    private func emptyBreakdownText(for kind: BreakdownKind) -> String {
+        kind == .energy ? l10n.s.energyAppsIdle : l10n.s.breakdownMeasuring
+    }
+
     private func breakdownValue(_ row: ProcessUsage, for kind: BreakdownKind) -> String {
-        kind == .memory ? formatMemory(UInt64(row.value)) : String(format: "%.1f%%", row.value)
+        kind == .memory ? formatMemory(UInt64(row.value))
+                        : String(format: "%.1f%%", locale: MetricFormat.locale, row.value)
     }
 
     // MARK: Temperatures
@@ -268,86 +302,30 @@ struct SystemSection: View {
     @ViewBuilder
     private func temperatureGrid(editing: Bool) -> some View {
         if !sysTemps {
-            PanelHiddenItemRow(
-                title: l10n.s.temperatures,
-                systemImage: "thermometer.medium",
-                isVisible: $sysTemps
-            )
+            PanelHiddenItemRow(title: l10n.s.temperatures,
+                               systemImage: "thermometer.medium",
+                               isVisible: $sysTemps)
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     subsectionLabel(l10n.s.temperatures)
                     Spacer(minLength: 0)
-
                     if editing {
                         PanelInlineHideButton(isVisible: $sysTemps)
                     }
                 }
-
-                let columns = Array(
-                    repeating: GridItem(.flexible(), spacing: 8),
-                    count: 3
-                )
-
-                LazyVGrid(columns: columns, spacing: 8) {
-                    if cpuAvailable,
-                       let value = monitor.snapshot.cpuTemperature {
-                        temperatureCell(
-                            icon: "cpu",
-                            label: l10n.s.cpuLabel,
-                            value: value
-                        )
+                HStack(spacing: 8) {
+                    if cpuAvailable {
+                        temperatureCell(icon: "cpu", label: l10n.s.cpuLabel,
+                                        value: monitor.snapshot.cpuTemperature)
                     }
-
-                    if gpuAvailable,
-                       let value = monitor.snapshot.gpuTemperature {
-                        temperatureCell(
-                            icon: "memorychip",
-                            label: l10n.s.gpuLabel,
-                            value: value
-                        )
-                    }
-
-                    if powerAvailable,
-                       let value = monitor.snapshot.batteryTemperature {
-                        temperatureCell(
-                            icon: "battery.100",
-                            label: l10n.s.batteryLabel,
-                            value: value
-                        )
-                    }
-
-                    if let value = monitor.snapshot.ssdTemperature {
-                        temperatureCell(
-                            icon: "internaldrive",
-                            label: "SSD",
-                            value: value
-                        )
-                    }
-
-                    if let value = monitor.snapshot.memoryTemperature {
-                        temperatureCell(
-                            icon: "memorychip.fill",
-                            label: "RAM",
-                            value: value
-                        )
-                    }
-
-                    if let value = monitor.snapshot.fanSpeed {
-                        fanCell(
-                            icon: "fanblades",
-                            label: "Fan",
-                            value: value
-                        )
+                    if gpuAvailable {
+                        temperatureCell(icon: "memorychip", label: l10n.s.gpuLabel,
+                                        value: monitor.snapshot.gpuTemperature)
                     }
                 }
-
                 if monitor.snapshot.cpuTemperature == nil,
-                   monitor.snapshot.gpuTemperature == nil,
-                   monitor.snapshot.batteryTemperature == nil,
-                   monitor.snapshot.ssdTemperature == nil,
-                   monitor.snapshot.memoryTemperature == nil,
-                   monitor.snapshot.fanSpeed == nil {
+                   monitor.snapshot.gpuTemperature == nil {
                     Text(l10n.s.monitorUnavailable)
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
@@ -356,7 +334,7 @@ struct SystemSection: View {
         }
     }
 
-    private func temperatureCell(icon: String, label: String, value: Double) -> some View {
+    private func temperatureCell(icon: String, label: String, value: Double?) -> some View {
         VStack(spacing: 3) {
             HStack(spacing: 4) {
                 Image(systemName: icon)
@@ -366,34 +344,16 @@ struct SystemSection: View {
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
-            Text(MetricFormat.temperature(value, unit: displayTemperatureUnit))
+            Text(value.map { MetricFormat.temperature($0, unit: displayTemperatureUnit) } ?? "-")
                 .font(.system(size: 15, weight: .semibold, design: .rounded))
                 .monospacedDigit()
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 6)
-        .background(Color.secondary.opacity(0.08))
-        .cornerRadius(6)
-    }
-
-    private func fanCell(icon: String, label: String, value: Double) -> some View {
-        VStack(spacing: 3) {
-            HStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.system(size: 9))
-                    .foregroundStyle(.secondary)
-                Text(label)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            }
-            Text("\(Int(value)) RPM")
-                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 6)
-        .background(Color.secondary.opacity(0.08))
-        .cornerRadius(6)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color.primary.opacity(0.045))
+        )
     }
 
     private var displayTemperatureUnit: TemperatureUnit {
@@ -419,9 +379,33 @@ struct SystemSection: View {
                               color: .accentColor,
                               maxValue: 1,
                               showsZeroBaseline: true)
-                        .frame(height: 22)
+                        .frame(height: 30)
+                        .graphCeilingLabel(MetricFormat.percent(1))
                 }
-                breakdownList(for: .cpu)
+                // The apps list folds only under the per-core bars; without
+                // them CPU expands straight to its apps, like GPU and Memory.
+                if sysCPUCores, expanded == .cpu {
+                    if !monitor.snapshot.cpuCoreUsage.isEmpty {
+                        CPUCoreMatrix(usage: monitor.snapshot.cpuCoreUsage)
+                    }
+                    Button {
+                        toggleCPUApps()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .rotationEffect(.degrees(cpuAppsExpanded ? 90 : 0))
+                            subsectionLabel(FeatureStrings.cpuCores(l10n.language).apps)
+                            Spacer(minLength: 0)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if !sysCPUCores || cpuAppsExpanded {
+                    breakdownList(for: .cpu)
+                }
             } else if editing, cpuAvailable {
                 PanelHiddenItemRow(title: l10n.s.cpuLabel, systemImage: "cpu", isVisible: $sysCPU)
             }
@@ -433,128 +417,17 @@ struct SystemSection: View {
                               color: PanelMetricColor.cyan(for: colorScheme),
                               maxValue: 1,
                               showsZeroBaseline: true)
-                        .frame(height: 22)
+                        .frame(height: 30)
+                        .graphCeilingLabel(MetricFormat.percent(1))
                 }
                 breakdownList(for: .gpu)
             } else if editing, gpuAvailable {
                 PanelHiddenItemRow(title: l10n.s.gpuLabel, systemImage: "memorychip", isVisible: $sysGPU)
             }
-            if sysBattery, batteryAvailable {
-                batteryUsageRow(editing: editing)
-            } else if editing, batteryAvailable {
-                PanelHiddenItemRow(title: l10n.s.batteryLabel,
-                                   systemImage: "battery.100",
-                                   isVisible: $sysBattery)
-            }
-            if menuBarPeripheralBattery, powerAvailable, !monitor.snapshot.peripheralBatteries.isEmpty {
-                peripheralBatteryRows
-            }
         }
     }
 
-    // MARK: Battery (charge level, next to CPU/GPU) and uptime
-
-    @ViewBuilder
-    private func batteryUsageRow(editing: Bool) -> some View {
-        if let charge = monitor.snapshot.power?.chargePercent {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Image(systemName: (monitor.snapshot.power?.isCharging ?? false) ? "bolt.fill" : "battery.100")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 10)
-                    Text(l10n.s.batteryLabel)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .frame(width: 52, alignment: .leading)
-                    UsageBar(fraction: Double(charge) / 100, tint: chargeTint(charge))
-                    Text("\(charge)%")
-                        .font(.system(size: 11, weight: .medium))
-                        .monospacedDigit()
-                        .frame(width: 38, alignment: .trailing)
-                    if editing {
-                        PanelInlineHideButton(isVisible: $sysBattery)
-                    }
-                }
-                if graphBattery, monitor.snapshot.batteryHistory.count >= 2 {
-                    Sparkline(values: monitor.snapshot.batteryHistory,
-                              color: PanelMetricColor.green(for: colorScheme),
-                              maxValue: 1,
-                              showsZeroBaseline: true)
-                        .frame(height: 22)
-                }
-                energyAppsHeader
-                breakdownList(for: .energy)
-            }
-        }
-    }
-
-    private var peripheralBatteryRows: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            subsectionLabel(l10n.s.monitorShowPeripheralBattery)
-            ForEach(PeripheralBatterySupport.sorted(monitor.snapshot.peripheralBatteries).prefix(5)) { device in
-                HStack(spacing: 8) {
-                    Image(systemName: peripheralIcon(for: device.kind))
-                        .font(.system(size: 9))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 10)
-                    Text(device.name)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 8)
-                    Text("\(device.percent)%")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .monospacedDigit()
-                }
-            }
-            let extra = max(0, monitor.snapshot.peripheralBatteries.count - 5)
-            if extra > 0 {
-                Text("+\(extra)")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-            }
-        }
-    }
-
-    private func peripheralIcon(for kind: PeripheralBatteryKind) -> String {
-        switch kind {
-        case .keyboard: return "keyboard"
-        case .mouse: return "computermouse"
-        case .trackpad: return "rectangle.and.hand.point.up.left"
-        case .audio: return "headphones"
-        case .device: return "battery.100"
-        }
-    }
-
-    private var energyAppsHeader: some View {
-        Button {
-            toggleBreakdown(.energy)
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .rotationEffect(.degrees(expanded == .energy ? 90 : 0))
-                Text(l10n.s.energyAppsTitle)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer()
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func chargeTint(_ charge: Int) -> Color {
-        if charge < 20 { return PanelMetricColor.red(for: colorScheme) }
-        if charge < 40 { return PanelMetricColor.yellow(for: colorScheme) }
-        return PanelMetricColor.green(for: colorScheme)
-    }
+    // MARK: Uptime
 
     @ViewBuilder
     private func uptimeRow(editing: Bool) -> some View {
@@ -624,7 +497,7 @@ struct SystemSection: View {
                 .minimumScaleFactor(0.8)
                 .frame(width: 52, alignment: .leading)
             UsageBar(fraction: fraction ?? 0)
-            Text(fraction.map { String(format: "%.0f%%", $0 * 100) } ?? "-")
+            Text(fraction.map { String(format: "%.0f%%", locale: MetricFormat.locale, $0 * 100) } ?? "-")
                 .font(.system(size: 11, weight: .medium))
                 .monospacedDigit()
                 .frame(width: 38, alignment: .trailing)
@@ -660,16 +533,37 @@ struct SystemSection: View {
                     }
                     .buttonStyle(.plain)
                 }
+                memorySecondaryRow(l10n.s.memoryCompressed, monitor.snapshot.memoryCompressed)
+                memorySecondaryRow(l10n.s.memoryCachedFiles, monitor.snapshot.memoryCached)
+                memorySecondaryRow(l10n.s.memorySwapUsed, monitor.snapshot.memorySwapUsed)
                 let memoryHistory = MonitorMemoryMetric.current.history(in: monitor.snapshot)
                 if graphMemory, memoryHistory.count >= 2 {
                     Sparkline(values: memoryHistory,
                               color: PanelMetricColor.mint(for: colorScheme),
                               maxValue: 1,
                               showsZeroBaseline: true)
-                        .frame(height: 22)
+                        .frame(height: 30)
+                        .graphCeilingLabel(MetricFormat.percent(1))
                 }
                 breakdownList(for: .memory)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func memorySecondaryRow(_ title: String, _ bytes: UInt64?) -> some View {
+        if let bytes {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(formatMemory(bytes))
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.leading, 16)
         }
     }
 
@@ -742,7 +636,7 @@ struct SystemSection: View {
 }
 
 /// Thin capacity bar for CPU/GPU usage.
-private struct UsageBar: View {
+struct UsageBar: View {
     @Environment(\.colorScheme) private var colorScheme
     let fraction: Double
     var tint: Color? = nil

@@ -8,10 +8,18 @@ import Combine
 /// title and the tooltip. Click handling is delegated back to the AppDelegate.
 final class StatusItemController {
     var onLeftClick: (() -> Void)?
-    var onRightClick: (() -> Void)?
+    /// Receives the button that was clicked, so a menu can open from it
+    /// while the main item is out of the bar.
+    var onRightClick: ((NSStatusBarButton?) -> Void)?
     var onMetricClick: ((MenuBarMetric, NSStatusBarButton) -> Void)?
+    var onClipboardPreviewClick: (() -> Void)?
 
     private(set) var statusItem: NSStatusItem!
+    /// The optional "show latest copy" item: same shape as a metric item —
+    /// independent, opt-in and separately clickable — but not itself a
+    /// MenuBarMetric, since its content comes from ClipboardHistoryService
+    /// rather than a SystemSnapshot reading.
+    private var clipboardPreviewStatusItem: NSStatusItem?
     private var metricStatusItems: [String: NSStatusItem] = [:]
     private var metricStatusItemFocus: [String: MenuBarMetric] = [:]
     private var cancellables = Set<AnyCancellable>()
@@ -20,6 +28,15 @@ final class StatusItemController {
     /// Last combination applied by updateIconAppearance, so refresh ticks
     /// don't re-render an unchanged icon every 2 seconds.
     private var lastIconStateKey = ""
+    /// Mirrors only the island's fullscreen presentation state. A notification
+    /// avoids loading NotchService when its feature was never installed.
+    private(set) var islandHiddenInFullscreen = false
+    /// True while the app itself keeps the main item out of the bar, for
+    /// Dynamic Island or for separate metrics, as opposed to macOS dropping
+    /// it. Recovery leaves such an item alone.
+    private(set) var mainItemHiddenByChoice = false
+    private var heldMicBadgeActive: Bool?
+    private var heldKeepAwakeSignal: Bool?
     /// A settings reply already waiting for the next turn of the run loop.
     private var settingsSyncScheduled = false
     /// How many readings in a row each metric has failed to render, so an
@@ -34,12 +51,20 @@ final class StatusItemController {
     /// is answered once afterwards rather than on top of it.
     private var isRefreshing = false
     private var refreshRequestedWhileRunning = false
+    /// True once the clipboard preview's own subscriptions are wired up.
+    /// Merely referencing ClipboardHistoryService.shared brings the whole
+    /// service to life — its saved history file and image folder included —
+    /// so bind() only touches it once the feature is actually available,
+    /// rather than for every launch regardless of whether anyone uses it.
+    private var clipboardBindingsInstalled = false
     private static let mainAutosaveName = "SpringDeskMenuBarItem"
     private static let metricAutosavePrefix = "SpringDeskMetric"
-    private static let maxPlacementGeneration = 10_000
+    private static let clipboardPreviewAutosaveName = "SpringDeskClipboardPreview"
     private static let emptyStatusImage = NSImage()
 
-    private struct MetricStatusGroup {
+    /// One separate menu bar item: a metric, or a metric with its temperature
+    /// when the two are combined.
+    struct MetricStatusGroup {
         let id: String
         let metrics: [MenuBarMetric]
         let focusMetric: MenuBarMetric
@@ -57,9 +82,17 @@ final class StatusItemController {
     var button: NSStatusBarButton? { statusItem.button }
 
     func containsStatusItem(at screenPoint: NSPoint) -> Bool {
-        let buttons = ([statusItem?.button] + metricStatusItems.values.map(\.button)).compactMap { $0 }
+        let items = [statusItem, clipboardPreviewStatusItem].compactMap { $0 } + Array(metricStatusItems.values)
+        // A hidden item keeps its last frame, which another app's item may
+        // occupy by now.
+        let buttons = items.filter(\.isVisible).compactMap(\.button)
+        // Bound once for the whole scan: a default argument is evaluated per
+        // call, so leaving it to the default would rebuild this per button.
+        let screenFrames = NSScreen.screens.map(\.frame)
         return buttons.contains { button in
-            guard let frame = button.window?.frame else { return false }
+            guard let frame = button.window?.frame,
+                  StatusItemAnchorSupport.isTrustworthyStatusFrame(frame, screenFrames: screenFrames)
+            else { return false }
             return frame.insetBy(dx: -4, dy: -8).contains(screenPoint)
         }
     }
@@ -67,27 +100,30 @@ final class StatusItemController {
     init() {
         installStatusItem()
         bind()
-
-        titleTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            self?.refresh()
-        }
-        titleTimer?.tolerance = 5
     }
 
     /// Creates the status item and configures its button. The menu bar item is the
-    /// app's only entry point, so an empty behavior set keeps it from being dragged
-    /// off the bar (reordering still works), and forcing isVisible undoes any hidden
-    /// state macOS may have persisted. If it ever goes missing, re-opening the app
-    /// recovers access (see applicationShouldHandleReopen) and the "Show menu bar
-    /// icon" button in Settings rebuilds it.
+    /// app's entry point unless the person lets Dynamic Island stand in for it, so
+    /// an empty behavior set keeps it from being dragged off the bar (reordering
+    /// still works), and forcing isVisible undoes any hidden state macOS may have
+    /// persisted. If it ever goes missing, re-opening the app recovers access (see
+    /// applicationShouldHandleReopen) and the "Show menu bar icon" button in
+    /// Settings rebuilds it.
     private func installStatusItem() {
+        // Nothing here may touch the saved placement. 3.3.3 retired a legacy
+        // 64pt offset on every launch and took working coordinates with it;
+        // giving up a spot is now something only an explicit recovery does.
+        //
         // A fresh NSStatusItem starts blank; the memoized icon state belongs
         // to the previous instance and must not suppress the first apply.
         lastIconStateKey = ""
+        // Recovery must place the full content from the start. A square slot
+        // can fit while its expanded title is dropped, leaving a stale frame
+        // that incorrectly makes the recovery look successful.
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         // A stable identity so macOS remembers the item's position across launches
         // and across rebuilds, instead of re-placing it at the crowded default spot.
-        statusItem.autosaveName = Self.mainAutosaveName(in: .standard)
+        statusItem.autosaveName = StatusItemPlacementSupport.mainAutosaveName(in: .standard)
         statusItem.behavior = []
         statusItem.isVisible = true
         if let button = statusItem.button {
@@ -105,54 +141,28 @@ final class StatusItemController {
         updateIconAppearance()
     }
 
-    /// Tears the status item down and builds a fresh one. When recovery is explicit,
-    /// reset the saved placement too; otherwise macOS can restore the new item to
-    /// the same hidden/crowded position that made it unreachable.
-    func recreateStatusItem(resetPlacement: Bool = false) {
-        if resetPlacement {
-            Self.bumpPlacementGeneration(in: .standard)
-            Self.seedProtectedPlacement(in: .standard)
-        }
+    /// Tears the status item down and builds a fresh one, dropping the hidden state
+    /// macOS remembered for it so the rebuilt one is not put straight back out of
+    /// sight — while keeping the spot the person arranged, which a brand new
+    /// identity would throw away.
+    func recreateStatusItem() {
+        // The item goes away first: AppKit writes its placement and remembered
+        // visibility back under its own name as it is removed, which would put
+        // back whatever was cleared a moment earlier.
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
+        StatusItemPlacementSupport.clearRememberedVisibility(in: .standard)
         installStatusItem()
     }
 
-    /// Placed with no saved position, a new item lands at the LEFT end of the
-    /// status area, right by the notch, which is the first zone macOS hides
-    /// when the bar runs out of room. That made the recovery useless exactly
-    /// on the crowded bars that lose the icon (issue #167). Seeding a small
-    /// preferred position (distance from the screen's right edge) makes the
-    /// rebuilt item claim a spot beside the clock, the last zone to be hidden.
-    private static let protectedPlacementOffset: Double = 64
-
-    private static func seedProtectedPlacement(in defaults: UserDefaults) {
-        defaults.set(protectedPlacementOffset,
-                     forKey: "NSStatusItem Preferred Position \(mainAutosaveName(in: defaults))")
-    }
-
-    private static func placementGeneration(in defaults: UserDefaults) -> Int {
-        min(max(defaults.integer(forKey: DefaultsKey.statusItemPlacementGeneration), 0),
-            maxPlacementGeneration)
-    }
-
-    private static func mainAutosaveName(in defaults: UserDefaults) -> String {
-        let generation = placementGeneration(in: defaults)
-        guard generation > 0 else { return mainAutosaveName }
-        return "\(mainAutosaveName).\(generation)"
-    }
-
-    private static func bumpPlacementGeneration(in defaults: UserDefaults) {
-        // The abandoned autosave name would otherwise strand macOS's saved
-        // placement keys forever (one pair per recovery).
-        let previousName = mainAutosaveName(in: defaults)
-        defaults.removeObject(forKey: "NSStatusItem Preferred Position \(previousName)")
-        defaults.removeObject(forKey: "NSStatusItem Visible \(previousName)")
-        // The spelling macOS actually uses for the remembered visibility. Left
-        // behind, it also keeps the item marked as hidden, which is the state
-        // the recovery exists to undo.
-        defaults.removeObject(forKey: "NSStatusItem VisibleCC \(previousName)")
-        defaults.set((placementGeneration(in: defaults) % maxPlacementGeneration) + 1,
-                     forKey: DefaultsKey.statusItemPlacementGeneration)
+    /// Starts the item over under a brand new identity, giving up the saved
+    /// position along with everything else macOS remembered about it. Last
+    /// resort: the item lands wherever macOS puts a first-time item, which on
+    /// a crowded bar can be a worse place than the one it came from, so this
+    /// is only for an icon that stayed away after keeping its spot.
+    func resetStatusItemPlacementIdentity() {
+        if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
+        StatusItemPlacementSupport.bumpPlacementGeneration(in: .standard)
+        installStatusItem()
     }
 
     private func bind() {
@@ -169,12 +179,15 @@ final class StatusItemController {
             .sink { [weak self] _ in self?.updateIconAppearance() }
             .store(in: &cancellables)
 
-        MicMuteService.shared.$isMuted
+        let micMute = MicMuteService.shared
+        micMute.$isMuted.combineLatest(micMute.$warning)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.updateIconAppearance() }
+            .sink { [weak self] _ in self?.refresh() }
             .store(in: &cancellables)
 
-        KeepAwakeManager.shared.$endDate
+        let awake = KeepAwakeManager.shared
+        awake.$endDate.combineLatest(awake.$activeAutomationConditions, awake.$waitingForPower)
+            .removeDuplicates { $0 == $1 }
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refresh() }
             .store(in: &cancellables)
@@ -191,6 +204,18 @@ final class StatusItemController {
                 self?.refresh()
             }
             .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: NotchService.fullscreenVisibilityDidChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                guard let self, let hidden = notification.userInfo?["hidden"] as? Bool,
+                      hidden != self.islandHiddenInFullscreen else { return }
+                self.islandHiddenInFullscreen = hidden
+                self.refresh()
+            }
+            .store(in: &cancellables)
+
+        bindClipboardPreviewIfAvailable()
 
         defaultsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification,
                                                                   object: nil,
@@ -213,7 +238,30 @@ final class StatusItemController {
             self.syncMonitorMode()
             self.updateIconAppearance()
             self.refresh()
+            self.bindClipboardPreviewIfAvailable()
+            self.syncClipboardPreviewItem()
         }
+    }
+
+    /// Wires up the clipboard preview's own subscriptions the first time the
+    /// feature is actually available — at launch if it already is, or the
+    /// moment a settings change (installing it from the hub, included) makes
+    /// it so. Referencing ClipboardHistoryService.shared any earlier would
+    /// bring the service to life for every launch, reading its saved history
+    /// file and scanning its image folder even for someone who never turned
+    /// the feature on.
+    private func bindClipboardPreviewIfAvailable() {
+        guard !clipboardBindingsInstalled, AppFeature.clipboardHistory.isAvailable else { return }
+        clipboardBindingsInstalled = true
+        ClipboardHistoryService.shared.$latestPasteboardEntry
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.syncClipboardPreviewItem() }
+            .store(in: &cancellables)
+
+        ClipboardHistoryService.shared.$isRunning
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.syncClipboardPreviewItem() }
+            .store(in: &cancellables)
     }
 
     deinit {
@@ -224,6 +272,9 @@ final class StatusItemController {
         if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
         for item in metricStatusItems.values {
             NSStatusBar.system.removeStatusItem(item)
+        }
+        if let clipboardPreviewStatusItem {
+            NSStatusBar.system.removeStatusItem(clipboardPreviewStatusItem)
         }
     }
 
@@ -236,10 +287,70 @@ final class StatusItemController {
         SystemMonitor.shared.setMenuBarActive(MenuBarMetric.anyEnabled(in: defaults))
     }
 
+    private func syncTitleTimer(keepAwakeActive: Bool,
+                                showsCountdown: Bool,
+                                endDate: Date?) {
+        let shouldRun = MenuBarSpacingSupport.needsTitleRefreshTimer(
+            keepAwakeActive: keepAwakeActive,
+            showsCountdown: showsCountdown,
+            hasEndDate: endDate != nil)
+        guard shouldRun else {
+            titleTimer?.invalidate()
+            titleTimer = nil
+            return
+        }
+        guard titleTimer == nil else { return }
+        let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+            self?.refresh()
+        }
+        timer.tolerance = 5
+        RunLoop.main.add(timer, forMode: .common)
+        titleTimer = timer
+    }
+
+    private var currentMicBadgeActive: Bool {
+        MicMuteService.shared.isMuted
+            && UserDefaults.standard.bool(forKey: DefaultsKey.micMuteMenuBarIndicator)
+    }
+
+    private var renderedMicBadgeActive: Bool {
+        heldMicBadgeActive ?? currentMicBadgeActive
+    }
+
+    private var currentKeepAwakeSignal: Bool {
+        MenuBarSpacingSupport.keepAwakeSignals(active: KeepAwakeManager.shared.isActive,
+                                               tint: .current, style: .current)
+    }
+
+    /// Whether a running Keep Awake session brings back the glyph the
+    /// metrics option hides. Held with the mic badge while a panel is open.
+    private var keepAwakeSignal: Bool {
+        heldKeepAwakeSignal ?? currentKeepAwakeSignal
+    }
+
+    /// Keeps the variable-width mic badge, and whether Keep Awake brings the
+    /// hidden glyph back, unchanged while any status item is anchoring an
+    /// open panel: either one would resize or show an item and move the
+    /// panel with it. The current state is rendered after it closes.
+    func setMicBadgeHeld(_ held: Bool) {
+        if held {
+            guard heldMicBadgeActive == nil else { return }
+            heldMicBadgeActive = currentMicBadgeActive
+            heldKeepAwakeSignal = currentKeepAwakeSignal
+            return
+        }
+        guard heldMicBadgeActive != nil else { return }
+        heldMicBadgeActive = nil
+        heldKeepAwakeSignal = nil
+        // The title's leading space follows the glyph, so the whole refresh
+        // runs, not just the icon; refresh() ends with updateIconAppearance().
+        refresh()
+    }
+
     /// Reflects keep-awake state and an available update in the icon. Updates
     /// keep the blue attention glyph; an active session uses the chosen icon.
     /// With the mute indicator option on, a red slashed mic joins the glyph
-    /// while the microphone is muted, whatever the underlying state. The
+    /// while Mic Mute is on, whatever the underlying state. The
     /// glyph can also hide entirely while metrics render in the title (user
     /// option); the decision reads the button's actual title, so it must run
     /// AFTER refresh() writes it — refresh() calls this at its end.
@@ -252,26 +363,30 @@ final class StatusItemController {
         } else {
             updateAvailable = false
         }
-        let micBadgeActive = MicMuteService.shared.isMuted
-            && defaults.bool(forKey: DefaultsKey.micMuteMenuBarIndicator)
+        let micBadgeActive = renderedMicBadgeActive
         let optionEnabled = defaults.bool(forKey: DefaultsKey.menuBarHideIconWithMetrics)
         let separateMetrics = defaults.bool(forKey: DefaultsKey.menuBarSeparateMetrics)
         let signal = updateAvailable || micBadgeActive
-        let hidden = MenuBarSpacingSupport.shouldHideStatusIcon(
+        let islandHides = MenuBarSpacingSupport.islandHidesStatusIcon(
+            in: defaults, hiddenInFullscreen: islandHiddenInFullscreen) && !signal
+        let hidden = islandHides || MenuBarSpacingSupport.shouldHideStatusIcon(
             optionEnabled: optionEnabled,
             separateMetrics: separateMetrics,
             metricsEnabled: MenuBarMetric.anyEnabled(in: defaults),
             renderedTitleLength: button.attributedTitle.length,
-            mustShowForSignal: signal)
+            mustShowForSignal: signal || keepAwakeSignal)
         // In the separate-items mode the metrics are their own clickable
         // items, so hiding means the whole main item steps aside instead of
-        // just its image (which is all that item has).
-        let mainItemHidden = MenuBarSpacingSupport.shouldHideMainStatusItem(
-            optionEnabled: optionEnabled,
-            separateMetrics: separateMetrics,
-            metricItemsShown: renderedMetricItemCount,
-            renderedTitleLength: button.attributedTitle.length,
-            mustShowForSignal: signal)
+        // just its image (which is all that item has). With Dynamic Island
+        // standing in, the item goes whenever it has no text of its own.
+        let mainItemHidden = (islandHides && button.attributedTitle.length == 0)
+            || MenuBarSpacingSupport.shouldHideMainStatusItem(
+                optionEnabled: optionEnabled,
+                separateMetrics: separateMetrics,
+                metricItemsShown: renderedMetricItemCount,
+                renderedTitleLength: button.attributedTitle.length,
+                mustShowForSignal: signal || keepAwakeSignal)
+        mainItemHiddenByChoice = mainItemHidden
         let keepAwakeActive = KeepAwakeManager.shared.isActive
 
         // refresh() runs on every monitor tick and lands here; re-rendering
@@ -279,7 +394,7 @@ final class StatusItemController {
         // image is only touched when some ingredient actually changed.
         let stateKey = [String(hidden), String(mainItemHidden), String(updateAvailable),
                         String(keepAwakeActive), KeepAwakeIconTint.current.rawValue,
-                        KeepAwakeActiveIcon.current.rawValue,
+                        KeepAwakeActiveIcon.current.rawValue, BlackHoleGlyph.chosenSymbolName,
                         String(micBadgeActive)].joined(separator: "|")
         guard stateKey != lastIconStateKey else { return }
         lastIconStateKey = stateKey
@@ -307,10 +422,19 @@ final class StatusItemController {
 
     @objc private func clicked() {
         if NSApp.currentEvent?.type == .rightMouseUp {
-            onRightClick?()
+            onRightClick?(statusItem.button)
         } else {
             onLeftClick?()
         }
+    }
+
+    /// The item a right-click menu opens from: the main one while it is in
+    /// the bar, otherwise the item that was clicked. A menu set on an item
+    /// that is out of the bar has nowhere on screen to open from.
+    func menuHost(for button: NSStatusBarButton?) -> NSStatusItem {
+        guard !statusItem.isVisible, let button else { return statusItem }
+        let others = [clipboardPreviewStatusItem].compactMap { $0 } + Array(metricStatusItems.values)
+        return others.first { $0.button === button } ?? statusItem
     }
 
     /// Updates the countdown title and tooltip from the current session state.
@@ -338,6 +462,10 @@ final class StatusItemController {
         let snapshot = SystemMonitor.shared.snapshot
         let metrics = MenuBarMetric.enabled(in: defaults)
         let separateMetrics = defaults.bool(forKey: DefaultsKey.menuBarSeparateMetrics)
+
+        syncTitleTimer(keepAwakeActive: manager.isActive,
+                       showsCountdown: defaults.bool(forKey: DefaultsKey.showCountdown),
+                       endDate: manager.endDate)
 
         // Compose the title from the keep-awake countdown (when shown) followed by
         // the pinned live metrics. Built attributed so the memory pressure dot can
@@ -391,24 +519,25 @@ final class StatusItemController {
             }
         } else {
             // The leading space separates the glyph from the text; with the
-            // glyph hidden by the metrics-only option it would be pure dead
-            // padding on the item's left edge. Same decision inputs as
-            // updateIconAppearance, with a sentinel length: the title is
-            // known non-empty on this branch.
+            // glyph hidden by the metrics-only option or by Dynamic Island it
+            // would be pure dead padding on the item's left edge. Same
+            // decision inputs as updateIconAppearance, with a sentinel length:
+            // the title is known non-empty on this branch.
             let updateAvailable: Bool
             if case .available = UpdateService.shared.state {
                 updateAvailable = true
             } else {
                 updateAvailable = false
             }
-            let micBadgeActive = MicMuteService.shared.isMuted
-                && defaults.bool(forKey: DefaultsKey.micMuteMenuBarIndicator)
-            let glyphHidden = MenuBarSpacingSupport.shouldHideStatusIcon(
-                optionEnabled: defaults.bool(forKey: DefaultsKey.menuBarHideIconWithMetrics),
-                separateMetrics: separateMetrics,
-                metricsEnabled: !metrics.isEmpty,
-                renderedTitleLength: 1,
-                mustShowForSignal: updateAvailable || micBadgeActive)
+            let signal = updateAvailable || renderedMicBadgeActive
+            let glyphHidden = (MenuBarSpacingSupport.islandHidesStatusIcon(
+                in: defaults, hiddenInFullscreen: islandHiddenInFullscreen) && !signal)
+                || MenuBarSpacingSupport.shouldHideStatusIcon(
+                    optionEnabled: defaults.bool(forKey: DefaultsKey.menuBarHideIconWithMetrics),
+                    separateMetrics: separateMetrics,
+                    metricsEnabled: !metrics.isEmpty,
+                    renderedTitleLength: 1,
+                    mustShowForSignal: signal || keepAwakeSignal)
             let full = NSMutableAttributedString(string: glyphHidden ? "" : " ")
             full.append(title)
             let stacked = full.string.contains("\n")
@@ -436,11 +565,12 @@ final class StatusItemController {
             }
         }
 
-        let toolTip: String
+        var toolTip: String
         if manager.isActive {
             if manager.sessionTrigger == .automation {
                 toolTip = FeatureStrings.keepAwakeAutomation(L10n.shared.language)
-                    .activeStatus(for: manager.activeAutomationConditions)
+                    .activeStatus(for: manager.activeAutomationConditions,
+                                  waitingForPower: manager.waitingForPower)
             } else if let end = manager.endDate {
                 toolTip = "\(strings.statusActiveUntil) \(Self.timeFormatter.string(from: end))"
             } else {
@@ -448,6 +578,9 @@ final class StatusItemController {
             }
         } else {
             toolTip = strings.statusIdleTooltip
+        }
+        if UserDefaults.standard.bool(forKey: DefaultsKey.micMuteMenuBarIndicator), let warning = MicMuteService.shared.warning {
+            toolTip += "\n" + warning.message
         }
         if button.toolTip != toolTip {
             button.toolTip = toolTip
@@ -462,7 +595,7 @@ final class StatusItemController {
     private func refreshMetricStatusItems(metrics: [MenuBarMetric],
                                           snapshot: SystemSnapshot,
                                           strings: Strings) {
-        let groups = metricStatusGroups(for: metrics, strings: strings)
+        let groups = Self.metricStatusGroups(for: metrics, strings: strings)
         let wanted = Set(groups.map(\.id))
         removeMetricStatusItems(except: wanted)
         var rendered = 0
@@ -486,22 +619,37 @@ final class StatusItemController {
 
             metricStatusItemFocus[group.id] = group.focusMetric
             let item = metricStatusItems[group.id] ?? installMetricStatusItem(for: group)
-            item.length = NSStatusItem.variableLength
+            if item.length != NSStatusItem.variableLength {
+                item.length = NSStatusItem.variableLength
+            }
             guard let button = item.button else { continue }
 
             let full = NSMutableAttributedString(attributedString: title)
+            let font = MenuBarRenderer.statusFont(stacked: false)
             full.addAttribute(.font,
-                              value: MenuBarRenderer.statusFont(stacked: false),
+                              value: font,
                               range: NSRange(location: 0, length: full.length))
-            button.font = MenuBarRenderer.statusFont(stacked: false)
-            button.attributedTitle = full
-            button.image = Self.emptyStatusImage
-            button.imagePosition = .noImage
-            button.toolTip = group.title
+            if button.font?.isEqual(font) != true {
+                button.font = font
+            }
+            if !full.isEqual(to: button.attributedTitle) {
+                button.attributedTitle = full
+            }
+            if button.image !== Self.emptyStatusImage {
+                button.image = Self.emptyStatusImage
+            }
+            if button.imagePosition != .noImage {
+                button.imagePosition = .noImage
+            }
+            if button.toolTip != group.title {
+                button.toolTip = group.title
+            }
         }
     }
 
-    private func metricStatusGroups(for metrics: [MenuBarMetric], strings: Strings) -> [MetricStatusGroup] {
+    /// How the enabled metrics split into separate items. Static so the
+    /// Settings preview draws the same split the bar does.
+    static func metricStatusGroups(for metrics: [MenuBarMetric], strings: Strings) -> [MetricStatusGroup] {
         guard MenuBarMetricAppearance.current.allowsCombinedTemperatures,
               UserDefaults.standard.bool(forKey: DefaultsKey.menuBarCombineTemperatures) else {
             return metrics.map {
@@ -547,7 +695,7 @@ final class StatusItemController {
                                      temperature: .batteryTemperature,
                                      primaryTitle: strings.batteryLabel)
             case .memory, .network, .diskUsage, .diskActivity, .batteryTime, .peripheralBattery, .power,
-                 .fanSpeed:
+                 .fanSpeed, .connectedDevices:
                 let id = metric.rawValue
                 guard emittedIDs.insert(id).inserted else { continue }
                 groups.append(MetricStatusGroup(id: id,
@@ -586,7 +734,7 @@ final class StatusItemController {
 
     @objc private func metricClicked(_ sender: NSStatusBarButton) {
         if NSApp.currentEvent?.type == .rightMouseUp {
-            onRightClick?()
+            onRightClick?(sender)
             return
         }
         guard let metric = focusMetric(from: sender) else {
@@ -616,13 +764,142 @@ final class StatusItemController {
         guard let item = metricStatusItems.removeValue(forKey: id) else { return }
         NSStatusBar.system.removeStatusItem(item)
     }
+
+    // MARK: - Clipboard preview item
+
+    /// Creates or removes the clipboard preview item for the feature itself
+    /// being on or off, and keeps its text current while it exists — hidden
+    /// rather than removed when there is simply nothing to show, so it never
+    /// sits in the bar as a bare empty gap.
+    /// Runs on every entries/isRunning change and on every settings sync, so
+    /// toggling the option or the character limit takes effect immediately.
+    private func syncClipboardPreviewItem() {
+        let defaults = UserDefaults.standard
+        // Checked before ever touching ClipboardHistoryService.shared: merely
+        // referencing it brings the whole service to life — its saved history
+        // file and image folder included — and this runs on every settings
+        // change, not just clipboard ones.
+        guard AppFeature.clipboardHistory.isAvailable,
+              defaults.bool(forKey: DefaultsKey.clipboardHistoryEnabled),
+              defaults.bool(forKey: DefaultsKey.clipboardHistoryMenuBarPreview)
+        else {
+            removeClipboardPreviewStatusItem()
+            return
+        }
+        let history = ClipboardHistoryService.shared
+        guard history.isRunning else {
+            removeClipboardPreviewStatusItem()
+            return
+        }
+
+        // The feature itself is on; keep the item itself alive even with
+        // nothing to show right now (e.g. right after Clear All) rather than
+        // removing it — macOS does not reliably restore a dragged position
+        // for an item recreated later, so removing it would land it back at
+        // the default spot the next time something is copied. Hidden rather
+        // than shown blank, though: an empty title would otherwise sit in
+        // the bar as a bare gap.
+        //
+        // No fallback to recentEntries here: latestPasteboardEntry is
+        // matched against the pasteboard's real content as soon as history
+        // starts watching (at launch, and whenever the feature is toggled
+        // back on) and kept correct from then on (nil means the pasteboard
+        // was actually cleared, or the last change was deliberately not
+        // recorded), so falling back to history would undo exactly that —
+        // e.g. auto clear wiping the pasteboard while the entry stays in
+        // history.
+        let entry = history.latestPasteboardEntry
+        let maxCharacters = Defaults.sanitizedClipboardMenuBarPreviewLength(
+            defaults.integer(forKey: DefaultsKey.clipboardHistoryMenuBarPreviewLength))
+        let text = entry?.menuBarText(maxCharacters: maxCharacters) ?? ""
+
+        let item = clipboardPreviewStatusItem ?? installClipboardPreviewStatusItem()
+        if item.length != NSStatusItem.variableLength {
+            item.length = NSStatusItem.variableLength
+        }
+        if item.isVisible != (entry != nil) {
+            item.isVisible = entry != nil
+        }
+        guard let button = item.button else { return }
+        // A non-nil empty image, not the metric items' actual glyph: same
+        // reasoning as their own emptyStatusImage use, so this text also
+        // dims correctly on an inactive display instead of staying full
+        // strength beside metrics that do.
+        if button.image !== Self.emptyStatusImage {
+            button.image = Self.emptyStatusImage
+        }
+        if button.imagePosition != .noImage {
+            button.imagePosition = .noImage
+        }
+        let font = MenuBarRenderer.statusFont(stacked: false)
+        if button.font?.isEqual(font) != true {
+            button.font = font
+        }
+        if button.title != text {
+            button.title = text
+        }
+        // menuBarText again rather than entry.preview directly: preview's
+        // .files case joins every file name with no bound of its own, so a
+        // large batch of files would otherwise make an unbounded tooltip.
+        // tooltipCharacters, not previewCharacters: previewCharacters is
+        // sized for a list row's three lines, which would still let a whole
+        // page of copied prose through as a hover tooltip.
+        let tooltip = entry?.menuBarText(maxCharacters: ClipboardHistoryEditing.tooltipCharacters) ?? ""
+        if button.toolTip != tooltip {
+            button.toolTip = tooltip
+        }
+    }
+
+    private func installClipboardPreviewStatusItem() -> NSStatusItem {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.autosaveName = Self.clipboardPreviewAutosaveName
+        item.behavior = []
+        // Registered before it is shown, for the same reason as
+        // installMetricStatusItem: showing it writes and announces its
+        // remembered position while this call is still on the stack.
+        clipboardPreviewStatusItem = item
+        item.isVisible = true
+        if let button = item.button {
+            button.font = MenuBarRenderer.statusFont(stacked: false)
+            button.alignment = .left
+            button.cell?.lineBreakMode = .byClipping
+            button.cell?.usesSingleLineMode = true
+            button.target = self
+            button.action = #selector(clipboardPreviewClicked)
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+        return item
+    }
+
+    @objc private func clipboardPreviewClicked() {
+        if NSApp.currentEvent?.type == .rightMouseUp {
+            onRightClick?(clipboardPreviewStatusItem?.button)
+            return
+        }
+        onClipboardPreviewClick?()
+    }
+
+    private func removeClipboardPreviewStatusItem() {
+        guard let item = clipboardPreviewStatusItem else { return }
+        clipboardPreviewStatusItem = nil
+        NSStatusBar.system.removeStatusItem(item)
+    }
 }
 
 /// The official mark, bundled as a template image so the idle state adapts to
 /// light and dark menu bars. Active states can use real colors for attention.
+/// A system symbol named in the menu bar settings can take the mark's place.
 enum BlackHoleGlyph {
-    /// Logical size of the glyph in the menu bar, in points.
-    private static let pointSize = NSSize(width: 20, height: 14)
+    /// Logical size of the glyph in the menu bar, in points. Wide because the
+    /// mark is ~1.97:1 and sized from its height. Tools/MakeIcon.swift writes
+    /// the bundled PNGs at this size; `--selftest` checks the two still agree.
+    static let pointSize = NSSize(width: 26, height: 20)
+
+    /// Requested ink height for the active states' system symbols. A compact
+    /// symbol has to stand taller than the wide mark to read as the same size,
+    /// matching the menu bar's other compact icons at ~15 pt. Antialiasing
+    /// costs about a point of what is asked for here.
+    private static let symbolHeight: CGFloat = 16
 
     /// Both scale representations go into one NSImage — loading the 1x file
     /// alone would render blurry on Retina menu bars.
@@ -641,9 +918,29 @@ enum BlackHoleGlyph {
         return image
     }()
 
+    /// The symbol named in the menu bar settings, empty for the mark.
+    static var chosenSymbolName: String {
+        Defaults.sanitizedMenuBarIconSymbol(
+            UserDefaults.standard.string(forKey: DefaultsKey.menuBarIconSymbol))
+    }
+
+    /// What every state starts from: the chosen symbol, or the bundled mark
+    /// when none is chosen or this Mac has no symbol by that name.
+    static func mark(symbolName: String = BlackHoleGlyph.chosenSymbolName) -> NSImage? {
+        customMark(named: symbolName) ?? base
+    }
+
+    /// A system symbol on the canvas the active symbols use, or nil when
+    /// this Mac has no symbol by that name: a typo, or a name from a newer
+    /// macOS that came with a settings backup.
+    static func customMark(named name: String) -> NSImage? {
+        guard !name.isEmpty else { return nil }
+        return fixedSizeSymbol(named: name)
+    }
+
     static func image(active: Bool) -> NSImage? {
         let tint = KeepAwakeIconTint.current
-        guard active else { return base ?? fallback(active: false) }
+        guard active else { return mark() ?? fallback(active: false) }
         return activeImage(style: .current, tint: tint)
     }
 
@@ -651,9 +948,9 @@ enum BlackHoleGlyph {
                             tint: KeepAwakeIconTint = .orange) -> NSImage? {
         let source: NSImage?
         if let symbolName = style.systemSymbolName {
-            source = fixedSizeSymbol(named: symbolName)
+            source = fixedSizeSymbol(named: symbolName, drop: style.menuBarDrop)
         } else {
-            source = base
+            source = mark()
         }
         guard let source else { return fallback(active: tint != .none) }
         guard let color = color(for: tint) else {
@@ -665,19 +962,26 @@ enum BlackHoleGlyph {
 
     /// System symbols have different natural widths. Center them inside the
     /// same canvas as the app glyph so activation never shifts nearby items.
-    private static func fixedSizeSymbol(named name: String) -> NSImage? {
+    ///
+    /// Sized by the symbol's ink rather than its bounding box: SF Symbols pad
+    /// their box by different amounts, so fitting the box leaves each style a
+    /// different, smaller size than asked for.
+    private static func fixedSizeSymbol(named name: String, drop: CGFloat = 0) -> NSImage? {
         guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 13, weight: .semibold)),
+            .withSymbolConfiguration(.init(pointSize: 15, weight: .semibold)),
               symbol.size.width > 0,
-              symbol.size.height > 0 else { return nil }
-        let available = NSSize(width: pointSize.width - 2, height: pointSize.height)
-        let scale = min(available.width / symbol.size.width,
-                        available.height / symbol.size.height)
+              symbol.size.height > 0,
+              let ink = inkBounds(of: symbol),
+              ink.width > 0, ink.height > 0 else { return nil }
+        let scale = min(symbolHeight / ink.height, (pointSize.width - 2) / ink.width)
         let drawSize = NSSize(width: symbol.size.width * scale,
                               height: symbol.size.height * scale)
+        // Offsets used to center the ink rather than the padded box.
+        let inkOrigin = NSPoint(x: ink.minX * scale, y: ink.minY * scale)
+        let inkSize = NSSize(width: ink.width * scale, height: ink.height * scale)
         let image = NSImage(size: pointSize, flipped: false) { rect in
-            let target = NSRect(x: rect.midX - drawSize.width / 2,
-                                y: rect.midY - drawSize.height / 2,
+            let target = NSRect(x: rect.midX - inkOrigin.x - inkSize.width / 2,
+                                y: rect.midY - inkOrigin.y - inkSize.height / 2 - drop,
                                 width: drawSize.width,
                                 height: drawSize.height)
             symbol.draw(in: target, from: .zero, operation: .sourceOver, fraction: 1)
@@ -687,15 +991,51 @@ enum BlackHoleGlyph {
         return image
     }
 
+    /// Bounding box of an image's visible pixels, in its own (bottom-up) point
+    /// space. Only runs when the menu bar icon changes, so rasterizing is cheap.
+    private static func inkBounds(of image: NSImage) -> NSRect? {
+        let sampling = 2
+        let wide = Int(ceil(image.size.width)) * sampling
+        let high = Int(ceil(image.size.height)) * sampling
+        guard wide > 0, high > 0,
+              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: wide, pixelsHigh: high,
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                         isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        // The context comes from the rep's pixel dimensions, so it draws in
+        // pixels; fill the whole bitmap and scale the bounds back down. A
+        // point-sized rect here would only cover a corner of it.
+        image.draw(in: NSRect(x: 0, y: 0, width: CGFloat(wide), height: CGFloat(high)))
+        NSGraphicsContext.restoreGraphicsState()
+
+        var minX = wide, minY = high, maxX = -1, maxY = -1
+        for y in 0..<high {
+            for x in 0..<wide where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.05 {
+                minX = min(minX, x); maxX = max(maxX, x)
+                minY = min(minY, y); maxY = max(maxY, y)
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return nil }
+        // colorAt() reads top-down; NSImage coordinates run bottom-up.
+        let unit = CGFloat(sampling)
+        return NSRect(x: CGFloat(minX) / unit,
+                      y: CGFloat(high - 1 - maxY) / unit,
+                      width: CGFloat(maxX - minX + 1) / unit,
+                      height: CGFloat(maxY - minY + 1) / unit)
+    }
+
     /// A blue, full-strength glyph used to flag an available update. Non-template
     /// (a real color), drawn by masking blue into the glyph's shape.
     static func attentionImage() -> NSImage? {
-        guard let base else { return fallback(active: true) }
-        return tintedImage(base, color: .systemBlue) ?? fallback(active: true)
+        guard let glyph = mark() else { return fallback(active: true) }
+        return tintedImage(glyph, color: .systemBlue) ?? fallback(active: true)
     }
 
     /// The given state image with a red slashed microphone beside it, shown
-    /// while the mute indicator option is on and the mic is muted. The badge
+    /// while the mute indicator option is on and Mic Mute is active. The badge
     /// is a real color, so the composite can't stay a template image; the
     /// drawing handler runs against the destination appearance, which keeps a
     /// template underlying glyph legible on both light and dark menu bars.
@@ -703,7 +1043,7 @@ enum BlackHoleGlyph {
         guard let underlying else { return nil }
         guard let badge = NSImage(systemSymbolName: "mic.slash.fill",
                                   accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold)) else { return nil }
+            .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold)) else { return nil }
         let gap: CGFloat = 2
         let badgeSize = badge.size
         let height = max(underlying.size.height, badgeSize.height)

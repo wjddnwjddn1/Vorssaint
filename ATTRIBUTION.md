@@ -4,7 +4,7 @@ Original project: Vorssaint, https://github.com/vorssaint/vorssaint-utils
 
 Intel adaptation: HectorPalomeque/vorssaint-utils-intel, https://github.com/HectorPalomeque/vorssaint-utils-intel
 
-Source snapshot: tag v3.3.0-intel, commit 7588c3f6142ba9c6d817052b4d45c3e10eb96d27.
+Source snapshot: upstream Vorssaint 3.4.5 (https://github.com/vorssaint/vorssaint-utils), plus Intel SMC sensor mapping and SpringDesk fork customizations.
 
 SpringDesk modifications dated 2026-10-23: Intel-only build, feature-count test correction, readable shortcut labels and wider controls, experimental local edge snapping, separate app identity and original monitor-shaped icon, disabled automatic upstream binary updates, and cleanup/uninstall self-protection for the new bundle identifier.
 

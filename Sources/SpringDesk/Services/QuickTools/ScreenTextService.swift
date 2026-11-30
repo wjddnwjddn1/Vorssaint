@@ -16,73 +16,40 @@ import Vision
 final class ScreenTextService: ObservableObject {
     static let shared = ScreenTextService()
 
-    @Published private(set) var shortcutRegistrationFailed = false
+    private var recognitionGeneration = 0
 
-    private let hotkey = QuickToolHotkey(id: 13)
-    private var session: ScreenshotSelectionController?
-
-    private var captureStrings: ScreenshotFeatureStrings {
-        FeatureStrings.screenshot(L10n.shared.language)
-    }
-
-    private init() {
-        hotkey.onPress = { [weak self] in self?.capture() }
-    }
+    private init() {}
 
     func syncWithPreferences() {
         guard AppFeature.screenOCR.isAvailable else {
-            shortcutRegistrationFailed = false
-            hotkey.unregister()
             cancelSession()
             return
         }
-        let enabled = UserDefaults.standard.bool(forKey: DefaultsKey.screenOCRShortcutEnabled)
-        let shortcut = GlobalShortcut.saved(for: DefaultsKey.screenOCRShortcut,
-                                            fallback: .screenOCRDefault)
-        shortcutRegistrationFailed = !hotkey.sync(enabled: enabled, shortcut: shortcut)
     }
 
     func suspend() {
-        hotkey.unregister()
         cancelSession()
     }
 
     private func cancelSession() {
-        session?.cancel()
-        session = nil
+        recognitionGeneration += 1
     }
 
     func capture() {
-        guard session == nil, !ScreenshotSelectionController.isSessionOnScreen else { return }
-        guard Permissions.shared.screenRecording else {
-            Permissions.shared.requestScreenRecording()
-            return
-        }
-        // The screen is always photographed first here: text has to hold
-        // still while it is being framed, and a still also keeps a menu or a
-        // tooltip on screen instead of closing it under the pointer.
-        let controller = ScreenshotSelectionController(freeze: true,
-                                                       includePointer: false,
-                                                       showLastRegion: false,
-                                                       purpose: L10n.shared.s.ocrName)
-        session = controller
-        controller.begin { [weak self] outcome in
-            guard let self else { return }
-            self.session = nil
-            switch outcome {
-            case .captured(let capture):
-                self.recognize(capture.image)
-            case .region:
-                // Only the recorder asks for geometry; this session never does.
-                break
-            case .scrollingRegion:
-                break
-            case .cancelled:
-                break
-            case .failed:
-                QuickToolHUD.show(icon: "text.viewfinder", message: self.captureStrings.captureFailed)
-            }
-        }
+        ScreenCaptureService.shared.capture(initial: .text)
+    }
+
+    func receiveUnifiedCapture(_ capture: ScreenshotSelectionController.Capture) {
+        recognize(capture.image,
+                  detectQRCodes: UserDefaults.standard.bool(
+                    forKey: DefaultsKey.screenOCRDetectQRCodes))
+    }
+
+    /// Copies text from an image that has already been captured. Screenshot
+    /// previews expose QR results separately, so this path deliberately runs
+    /// text recognition even when the image also contains a code.
+    func copyText(from image: CGImage) {
+        recognize(image, detectQRCodes: false)
     }
 
     /// What a captured region turned out to hold.
@@ -92,11 +59,25 @@ final class ScreenTextService: ObservableObject {
         case empty
     }
 
-    private func recognize(_ image: CGImage) {
-        let detectQRCodes = UserDefaults.standard.bool(forKey: DefaultsKey.screenOCRDetectQRCodes)
-        DispatchQueue.global(qos: .userInitiated).async {
-            let outcome = Self.outcome(for: image, detectQRCodes: detectQRCodes)
-            DispatchQueue.main.async {
+    private func recognize(_ image: CGImage, detectQRCodes: Bool) {
+        guard AppFeature.screenOCR.isAvailable else { return }
+        recognitionGeneration += 1
+        let generation = recognitionGeneration
+        let pasteboardChangeCount = NSPasteboard.general.changeCount
+        let removeLineBreaks = UserDefaults.standard.bool(forKey: DefaultsKey.screenOCRRemoveLineBreaks)
+        let fallbackLanguages = MediaSupport.recognitionLanguages(for: L10n.shared.language.rawValue)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let outcome = ScreenTextService.outcome(for: ScreenTextService.recognitionImage(image),
+                                                    detectQRCodes: detectQRCodes,
+                                                    removeLineBreaks: removeLineBreaks,
+                                                    fallbackLanguages: fallbackLanguages)
+            DispatchQueue.main.async { [weak self] in
+                // A later copy belongs to the user, even if this recognition
+                // is still the latest OCR request. Never replace it with a
+                // result from an earlier capture.
+                guard self?.recognitionGeneration == generation,
+                      AppFeature.screenOCR.isAvailable,
+                      NSPasteboard.general.changeCount == pasteboardChangeCount else { return }
                 let strings = L10n.shared.s
                 switch outcome {
                 case .qr(let reading):
@@ -113,36 +94,86 @@ final class ScreenTextService: ObservableObject {
         }
     }
 
+    /// A capture can run to tens of megapixels, like a long scrolling
+    /// capture in a screenshot preview or a large area on an 8K display.
+    /// Past the bound the clipboard history's Copy text uses, either is
+    /// scaled down here, off the main thread, before Vision reads it.
+    private static func recognitionImage(_ image: CGImage) -> CGImage {
+        guard let size = ClipboardImageRecognition.scaledSize(width: image.width, height: image.height),
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil,
+                                      width: size.width,
+                                      height: size.height,
+                                      bitsPerComponent: 8,
+                                      bytesPerRow: 0,
+                                      space: colorSpace,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return image }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: size.width, height: size.height))
+        return context.makeImage() ?? image
+    }
+
     /// Decides what a captured region holds. A QR code wins over the text:
     /// it is the thing the user pointed at, and the scan is a fast pass that
     /// falls through to text recognition when no code is found. Pure enough
     /// to exercise directly on a known image.
-    static func outcome(for image: CGImage, detectQRCodes: Bool) -> Outcome {
+    static func outcome(for image: CGImage,
+                        detectQRCodes: Bool,
+                        removeLineBreaks: Bool,
+                        fallbackLanguages: [String] = ["en-US"]) -> Outcome {
         if detectQRCodes, let reading = BarcodeDetector.read(image) {
             return .qr(reading)
         }
 
+        var lines = recognizedLines(in: image,
+                                    level: .accurate,
+                                    automaticallyDetectLanguage: true,
+                                    preferredLanguages: fallbackLanguages)
+        if lines.isEmpty {
+            // The fast path uses a different recognition model. It is a
+            // separate second chance when the accurate model returns no text.
+            lines = recognizedLines(in: image,
+                                    level: .fast,
+                                    automaticallyDetectLanguage: false,
+                                    preferredLanguages: fallbackLanguages)
+        }
+        let text = QuickToolsSupport.joinedRecognizedText(lines,
+                                                         removingLineBreaks: removeLineBreaks)
+        return text.isEmpty ? .empty : .text(text)
+    }
+
+    private static func recognizedLines(
+        in image: CGImage,
+        level: VNRequestTextRecognitionLevel,
+        automaticallyDetectLanguage: Bool,
+        preferredLanguages: [String] = []
+    ) -> [QuickToolsSupport.RecognizedLine] {
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
+        request.recognitionLevel = level
         request.usesLanguageCorrection = true
-        request.automaticallyDetectsLanguage = true
+        request.automaticallyDetectsLanguage = automaticallyDetectLanguage
+        if !preferredLanguages.isEmpty,
+           let supported = try? request.supportedRecognitionLanguages() {
+            let available = preferredLanguages.filter { supported.contains($0) }
+            if !available.isEmpty { request.recognitionLanguages = available }
+        }
 
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        try? handler.perform([request])
+        guard (try? handler.perform([request])) != nil else { return [] }
 
-        let lines = (request.results ?? []).compactMap { observation -> QuickToolsSupport.RecognizedLine? in
+        return (request.results ?? []).compactMap { observation -> QuickToolsSupport.RecognizedLine? in
             guard let candidate = observation.topCandidates(1).first else { return nil }
             return QuickToolsSupport.RecognizedLine(text: candidate.string,
                                                     x: observation.boundingBox.minX,
                                                     y: observation.boundingBox.midY)
         }
-        let text = QuickToolsSupport.joinedRecognizedText(lines)
-        return text.isEmpty ? .empty : .text(text)
     }
 
-    private static func copyToPasteboard(_ value: String) {
+    static func copyToPasteboard(_ value: String) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
+        pasteboard.declareSpringDeskSource()
         pasteboard.setString(value, forType: .string)
     }
 }

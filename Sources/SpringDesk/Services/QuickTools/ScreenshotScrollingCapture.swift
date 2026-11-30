@@ -3,11 +3,10 @@
 
 import AppKit
 import CoreGraphics
-import Darwin
 
-/// Captures a selected region until scrolling no longer changes it, then joins
-/// only overlaps that can be identified confidently. Nothing stays installed
-/// between captures: each scroll event, image and sample belongs to this call.
+/// Watches a selected region while the person scrolls it, then joins only
+/// overlaps that can be identified confidently. Pixel polling also handles
+/// scrollbar drags and keyboard scrolling without global event permissions.
 enum ScreenshotScrollingCapture {
     final class FinishSignal: @unchecked Sendable {
         private let lock = NSLock()
@@ -34,115 +33,271 @@ enum ScreenshotScrollingCapture {
         case failed
     }
 
-    private struct StitchSlice {
-        let image: CGImage
-        let topCrop: Int
+    protocol AutomaticScroller {
+        @MainActor func isCurrent() -> Bool
+        @MainActor func scroll() -> Bool
     }
+
+    enum AutoScrollAction: Equatable { case wait, scroll, finish, partial }
+
+    /// The capture loop drives scrolling only after observing its previous
+    /// attempt. No independent timer can keep scrolling after cancellation.
+    struct AutoScrollState {
+        private var waitingSince: TimeInterval?
+        private var attemptedAt: TimeInterval?
+        private var heightBeforeAttempt = 0
+        private var attemptsWithoutProgress = 0
+
+        mutating func next(now: TimeInterval, height: Int, settled: Bool,
+                           unmatched: Bool = false) -> AutoScrollAction {
+            if waitingSince == nil { waitingSince = now }
+            if let attemptedAt {
+                let elapsed = now - attemptedAt
+                guard elapsed >= 0.55, settled || elapsed >= 1.5 else { return .wait }
+                // Another step could move the last good frame entirely out of view.
+                if unmatched { return .partial }
+                attemptsWithoutProgress = height > heightBeforeAttempt ? 0 : attemptsWithoutProgress + 1
+                if attemptsWithoutProgress >= 3 { return .finish }
+            } else if !settled, now - (waitingSince ?? now) < 1.5 {
+                return .wait
+            }
+            attemptedAt = now
+            heightBeforeAttempt = height
+            return .scroll
+        }
+    }
+
+    private static let sampleInterval: TimeInterval = 0.09
+    private static let settleInterval: TimeInterval = 0.22
+    private static let finishGraceInterval: TimeInterval = 0.85
 
     static func capture(region: RecorderSupport.Region,
                         includePointer: Bool,
                         hideSpringDeskWindows: Bool,
                         protectedWindowIDs: Set<CGWindowID>,
                         finishSignal: FinishSignal,
-                        targetPID: pid_t) async -> Result {
+                        autoScroll: AutomaticScroller? = nil,
+                        onProgress: @escaping @MainActor (Int) -> Void) async -> Result {
         do {
-            try await Task.sleep(nanoseconds: 140_000_000)
             try Task.checkCancellation()
-
-            guard let first = await capturedRegion(region,
-                                                   includePointer: includePointer,
-                                                   hideSpringDeskWindows: hideSpringDeskWindows,
-                                                   protectedWindowIDs: protectedWindowIDs)
-            else { return .failed }
+            guard let source = await ScreenshotCaptureEngine.prepareDisplayRegion(
+                displayID: region.displayID, pixelRect: region.pixelRect,
+                includePointer: includePointer, hideSpringDeskWindows: hideSpringDeskWindows,
+                protectedWindowIDs: protectedWindowIDs),
+                  let firstFrame = await source.image(),
+                  await autoScroll?.isCurrent() != false,
+                  let first = contentFrame(firstFrame)
+            else { return Task.isCancelled ? .cancelled : .failed }
             try Task.checkCancellation()
             guard let firstSample = sample(first) else { return .failed }
 
             let startedAt = ProcessInfo.processInfo.systemUptime
-            let step = ScreenshotSupport.scrollingCaptureStepPoints(
-                regionHeight: region.anchorRect.height)
-            var slices = [StitchSlice(image: first, topCrop: 0)]
+            var slices = [first]
             var previousSample = firstSample
+            var lastObservedSample = firstSample
             var totalHeight = first.height
             var retainedPixels = first.width * first.height
+            var contentSampleColumns: Range<Int>?
+            var contentPixelColumns: Range<Int>?
+            var fixedBottomPixels = 0
+            var footerSlice: CGImage?
+            var hasUnmatchedContent = false
+            var lastChangedAt = startedAt
+            var lastCaptureAt = ProcessInfo.processInfo.systemUptime
+            var scrollPending = false
+            var finishRequestedAt: TimeInterval?
+            var automatic = AutoScrollState()
+            await onProgress(totalHeight)
 
             while true {
                 try Task.checkCancellation()
-                if finishSignal.isRequested {
-                    return completed(slices: slices, region: region, result: .success)
+
+                let now = ProcessInfo.processInfo.systemUptime
+                if finishSignal.isRequested, finishRequestedAt == nil {
+                    finishRequestedAt = now
+                    // Take one final frame even if no wheel event was delivered.
+                    scrollPending = true
                 }
-                if ProcessInfo.processInfo.systemUptime - startedAt
+                if let finishRequestedAt,
+                   !scrollPending || now - finishRequestedAt >= finishGraceInterval {
+                    return completedByUser(
+                        slices: slices,
+                        footerSlice: footerSlice,
+                        region: region,
+                        hasUnmatchedContent: hasUnmatchedContent)
+                }
+                if now - startedAt
                     >= ScreenshotSupport.scrollingCaptureMaximumDuration
                     || slices.count >= ScreenshotSupport.scrollingCaptureMaximumFrames {
-                    return completed(slices: slices, region: region, result: .limited)
+                    return completed(slices: slices,
+                                     footerSlice: footerSlice,
+                                     region: region,
+                                     result: .limited)
                 }
-                guard postScrollDown(points: step,
-                                     anchorRect: region.anchorRect,
-                                     targetPID: targetPID) else {
-                    return .failed
-                }
-                try await Task.sleep(nanoseconds: 360_000_000)
-                try Task.checkCancellation()
 
-                guard var current = await capturedRegion(region,
-                                                         includePointer: includePointer,
-                                                         hideSpringDeskWindows: hideSpringDeskWindows,
-                                                         protectedWindowIDs: protectedWindowIDs)
-                else { return .failed }
-                try Task.checkCancellation()
-                guard var currentSample = sample(current) else { return .failed }
-                var transition = ScreenshotSupport.scrollingTransition(
-                    previous: previousSample, current: currentSample)
-                try Task.checkCancellation()
-
-                // A target with animated or inertial scrolling may still be
-                // moving at the first capture. One settled retry avoids both a
-                // false seam and another scroll event.
-                if transition == .unmatched {
-                    try await Task.sleep(nanoseconds: 180_000_000)
-                    try Task.checkCancellation()
-                    guard let settled = await capturedRegion(
-                        region,
-                        includePointer: includePointer,
-                        hideSpringDeskWindows: hideSpringDeskWindows,
-                        protectedWindowIDs: protectedWindowIDs)
-                    else { return .failed }
-                    try Task.checkCancellation()
-                    guard let settledSample = sample(settled) else { return .failed }
-                    current = settled
-                    currentSample = settledSample
-                    transition = ScreenshotSupport.scrollingTransition(
-                        previous: previousSample, current: currentSample)
-                    try Task.checkCancellation()
+                // Observe pixels throughout the session. Wheel monitors miss
+                // scrollbar drags, keyboard scrolling and some other apps.
+                let sinceLastCapture = now - lastCaptureAt
+                if sinceLastCapture < sampleInterval {
+                    try await Task.sleep(nanoseconds: UInt64(
+                        (sampleInterval - sinceLastCapture) * 1_000_000_000))
+                    continue
                 }
+
+                guard let frame = await source.image(),
+                      await autoScroll?.isCurrent() != false,
+                      let current = contentFrame(frame),
+                      let currentSample = sample(current)
+                else {
+                    return completed(slices: slices, footerSlice: footerSlice,
+                                     region: region, result: .partial)
+                }
+                try Task.checkCancellation()
+                lastCaptureAt = ProcessInfo.processInfo.systemUptime
+                let frameIsStable = ScreenshotSupport.scrollingSamplesAreStable(
+                    lastObservedSample,
+                    currentSample,
+                    contentColumns: contentSampleColumns)
+                lastObservedSample = currentSample
+                if !frameIsStable { lastChangedAt = lastCaptureAt }
+                let transition = ScreenshotSupport.scrollingTransition(
+                    previous: previousSample,
+                    current: currentSample,
+                    contentColumns: contentSampleColumns)
 
                 switch transition {
                 case .end:
-                    return completed(slices: slices, region: region, result: .success)
+                    hasUnmatchedContent = false
 
-                case .advanced(let sampleOverlap):
+                case .advanced(let sampleOverlap, .forward, let matchedColumns):
                     let overlap = Int((CGFloat(sampleOverlap) / CGFloat(currentSample.height)
                         * CGFloat(current.height)).rounded())
                     guard overlap > 0, overlap < current.height else { return .failed }
-                    let nextHeight = totalHeight + current.height - overlap
-                    guard current.width > 0,
+                    let establishingContent = contentSampleColumns == nil
+                    if establishingContent {
+                        // Matching may use only the narrow text at one edge of
+                        // a Terminal. It is evidence of movement, not the bounds
+                        // of the selected image; keep every selected column.
+                        let pixelColumns = 0..<current.width
+                        let fixedBottomRows = ScreenshotSupport.scrollingFixedBottomRows(
+                            previous: previousSample,
+                            current: currentSample,
+                            overlap: sampleOverlap,
+                            contentColumns: matchedColumns)
+                        fixedBottomPixels = Int(
+                            (CGFloat(fixedBottomRows) / CGFloat(currentSample.height)
+                                * CGFloat(current.height)).rounded())
+                        guard let newContentRows = ScreenshotSupport.scrollingNewContentRows(
+                            imageHeight: current.height,
+                            overlap: overlap,
+                            fixedBottomRows: fixedBottomPixels),
+                              let croppedFirst = copiedStrip(from: first,
+                                                            columns: pixelColumns,
+                                                            topCrop: 0,
+                                                            bottomCrop: fixedBottomPixels)
+                        else { return .failed }
+                        contentSampleColumns = matchedColumns
+                        contentPixelColumns = pixelColumns
+                        slices[0] = croppedFirst
+                        retainedPixels = croppedFirst.width * croppedFirst.height
+
+                        if fixedBottomPixels > 0 {
+                            guard let footer = copiedStrip(
+                                from: current,
+                                columns: pixelColumns,
+                                topCrop: newContentRows.upperBound,
+                                bottomCrop: 0)
+                            else { return .failed }
+                            footerSlice = footer
+                            retainedPixels += footer.width * footer.height
+                        }
+                    }
+                    guard let pixelColumns = contentPixelColumns else { return .failed }
+                    guard let newContentRows = ScreenshotSupport.scrollingNewContentRows(
+                        imageHeight: current.height,
+                        overlap: overlap,
+                        fixedBottomRows: fixedBottomPixels)
+                    else { return .failed }
+                    let stripHeight = newContentRows.count
+                    let nextHeight = totalHeight + stripHeight
+                    guard !pixelColumns.isEmpty,
                           nextHeight <= ScreenshotSupport.scrollingCaptureMaximumPixels
-                            / current.width
+                            / pixelColumns.count
                     else {
-                        return completed(slices: slices, region: region, result: .limited)
+                        return completed(slices: slices,
+                                         footerSlice: footerSlice,
+                                         region: region,
+                                         result: .limited)
                     }
-                    let currentPixels = current.width * current.height
-                    guard retainedPixels <= ScreenshotSupport.scrollingCaptureMaximumRawPixels
-                            - currentPixels else {
-                        return completed(slices: slices, region: region, result: .limited)
+                    guard let strip = copiedStrip(from: current,
+                                                  columns: pixelColumns,
+                                                  topCrop: newContentRows.lowerBound,
+                                                  bottomCrop: current.height
+                                                    - newContentRows.upperBound)
+                    else { return .failed }
+                    let stripPixels = strip.width * strip.height
+                    guard stripPixels <= ScreenshotSupport.scrollingCaptureMaximumRetainedPixels,
+                          retainedPixels
+                            <= ScreenshotSupport.scrollingCaptureMaximumRetainedPixels
+                                - stripPixels else {
+                        return completed(slices: slices,
+                                         footerSlice: footerSlice,
+                                         region: region,
+                                         result: .limited)
                     }
-                    slices.append(StitchSlice(image: current, topCrop: overlap))
+                    if fixedBottomPixels > 0, !establishingContent {
+                        guard let footer = copiedStrip(
+                            from: current,
+                            columns: pixelColumns,
+                            topCrop: current.height - fixedBottomPixels,
+                            bottomCrop: 0)
+                        else { return .failed }
+                        footerSlice = footer
+                    }
+                    // Keep only new pixels. Retaining every full frame made a
+                    // common Retina selection hit the memory guard after about
+                    // eleven scrolls even though the final image was still safe.
+                    slices.append(strip)
                     totalHeight = nextHeight
-                    retainedPixels += currentPixels
+                    retainedPixels += stripPixels
                     previousSample = currentSample
+                    hasUnmatchedContent = false
+                    await onProgress(totalHeight)
+
+                case .advanced(_, .backward, _):
+                    // Scrolling back never duplicates pixels already kept. A
+                    // later forward movement can continue from the furthest
+                    // accepted frame without inventing a seam.
+                    hasUnmatchedContent = autoScroll != nil
 
                 case .unmatched:
-                    guard slices.count > 1 else { return .failed }
-                    return completed(slices: slices, region: region, result: .partial)
+                    hasUnmatchedContent = true
+                }
+
+                scrollPending = !frameIsStable || lastCaptureAt - lastChangedAt < settleInterval
+                if let autoScroll, !finishSignal.isRequested {
+                    switch automatic.next(now: lastCaptureAt, height: totalHeight,
+                                          settled: !scrollPending, unmatched: hasUnmatchedContent) {
+                    case .wait:
+                        break
+                    case .finish:
+                        return completed(slices: slices, footerSlice: footerSlice,
+                                         region: region, result: .success)
+                    case .partial:
+                        return completed(slices: slices, footerSlice: footerSlice,
+                                         region: region, result: .partial)
+                    case .scroll:
+                        // Finish and Cancel come from the main thread. Check there
+                        // too, after the hop and immediately before posting.
+                        let canContinue = await MainActor.run {
+                            if Task.isCancelled || finishSignal.isRequested { return true }
+                            return autoScroll.scroll()
+                        }
+                        guard canContinue else {
+                            return completed(slices: slices, footerSlice: footerSlice,
+                                             region: region, result: .partial)
+                        }
+                    }
                 }
             }
         } catch is CancellationError {
@@ -152,17 +307,35 @@ enum ScreenshotScrollingCapture {
         }
     }
 
+    private static func completedByUser(slices: [CGImage],
+                                        footerSlice: CGImage?,
+                                        region: RecorderSupport.Region,
+                                        hasUnmatchedContent: Bool) -> Result {
+        guard hasUnmatchedContent else {
+            return completed(slices: slices,
+                             footerSlice: footerSlice,
+                             region: region,
+                             result: .success)
+        }
+        return completed(slices: slices,
+                         footerSlice: footerSlice,
+                         region: region,
+                         result: .partial)
+    }
+
     private enum CompletedResult {
         case success
         case partial
         case limited
     }
 
-    private static func completed(slices: [StitchSlice],
+    private static func completed(slices: [CGImage],
+                                  footerSlice: CGImage?,
                                   region: RecorderSupport.Region,
                                   result: CompletedResult) -> Result {
         guard !Task.isCancelled else { return .cancelled }
-        guard let image = stitch(slices) else {
+        let completedSlices = footerSlice.map { slices + [$0] } ?? slices
+        guard let image = stitch(completedSlices) else {
             return Task.isCancelled ? .cancelled : .failed
         }
         guard !Task.isCancelled else { return .cancelled }
@@ -177,81 +350,51 @@ enum ScreenshotScrollingCapture {
         }
     }
 
-    private static func capturedRegion(_ region: RecorderSupport.Region,
-                                       includePointer: Bool,
-                                       hideSpringDeskWindows: Bool,
-                                       protectedWindowIDs: Set<CGWindowID>) async -> CGImage? {
-        await ScreenshotCaptureEngine.captureDisplayRegion(
-            displayID: region.displayID,
-            pixelRect: region.pixelRect,
-            includePointer: includePointer,
-            hideSpringDeskWindows: hideSpringDeskWindows,
-            protectedWindowIDs: protectedWindowIDs)
-    }
-
-    /// Resolve the app beneath the chosen area before our progress HUD appears.
-    /// Scroll events can then go straight to that app without moving the real
-    /// pointer to the event's target coordinates.
-    static func targetPID(for region: RecorderSupport.Region) -> pid_t? {
-        let options: CGWindowListOption
-        let relativeTo: CGWindowID
-        if let windowID = region.windowID {
-            options = [.optionIncludingWindow]
-            relativeTo = windowID
-        } else {
-            options = [.optionOnScreenOnly, .excludeDesktopElements]
-            relativeTo = kCGNullWindowID
+    /// ScreenCaptureKit can pad a region with a transparent edge row. Keeping
+    /// that row in each appended strip produces a dark seam in image viewers.
+    /// Remove only fully transparent outer rows/columns before matching, so the
+    /// overlap and strip coordinates describe the same actual screen pixels.
+    private static func contentFrame(_ image: CGImage) -> CGImage? {
+        if [.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo) { return image }
+        let width = image.width, height = image.height
+        guard width > 0, height > 0 else { return nil }
+        var alpha = [UInt8](repeating: 0, count: width * height)
+        let drawn = alpha.withUnsafeMutableBytes { bytes -> Bool in
+            guard let context = CGContext(data: bytes.baseAddress, width: width, height: height,
+                                          bitsPerComponent: 8, bytesPerRow: width,
+                                          space: CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue)
+            else { return false }
+            context.interpolationQuality = .none
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
         }
-        guard let windows = CGWindowListCopyWindowInfo(options, relativeTo)
-                as? [[String: Any]] else { return nil }
-        let mainHeight = NSScreen.screens.first?.frame.height ?? 0
-        let point = CGPoint(x: region.anchorRect.midX,
-                            y: mainHeight - region.anchorRect.midY)
-
-        for window in windows {
-            guard let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue,
-                  layer == 0,
-                  (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0,
-                  let pid = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  pid > 0,
-                  let rawBounds = window[kCGWindowBounds as String] as? [String: Any],
-                  let x = (rawBounds["X"] as? NSNumber)?.doubleValue,
-                  let y = (rawBounds["Y"] as? NSNumber)?.doubleValue,
-                  let width = (rawBounds["Width"] as? NSNumber)?.doubleValue,
-                  let height = (rawBounds["Height"] as? NSNumber)?.doubleValue,
-                  CGRect(x: x, y: y, width: width, height: height).contains(point)
-            else { continue }
-            return pid_t(pid)
+        guard drawn else { return nil }
+        var top = 0, bottom = height, left = 0, right = width
+        while top < bottom && alpha[(top * width)..<((top + 1) * width)].allSatisfy({ $0 == 0 }) {
+            top += 1
         }
-        return nil
-    }
-
-    private static func postScrollDown(points: CGFloat,
-                                       anchorRect: CGRect,
-                                       targetPID: pid_t) -> Bool {
-        let pixels = Int32(clamping: Int(points.rounded()))
-        guard pixels > 0,
-              let event = CGEvent(scrollWheelEvent2Source: nil,
-                                  units: .pixel,
-                                  wheelCount: 1,
-                                  wheel1: -pixels,
-                                  wheel2: 0,
-                                  wheel3: 0)
-        else { return false }
-        let mainHeight = NSScreen.screens.first?.frame.height ?? 0
-        event.location = CGPoint(x: anchorRect.midX,
-                                 y: mainHeight - anchorRect.midY)
-        event.setIntegerValueField(.eventSourceUserData,
-                                   value: ScrollWheelSupport.syntheticTag)
-        event.postToPid(targetPID)
-        return true
+        while bottom > top && alpha[((bottom - 1) * width)..<(bottom * width)].allSatisfy({ $0 == 0 }) {
+            bottom -= 1
+        }
+        guard top < bottom else { return nil }
+        while left < right && (top..<bottom).allSatisfy({ alpha[$0 * width + left] == 0 }) {
+            left += 1
+        }
+        while right > left && (top..<bottom).allSatisfy({ alpha[$0 * width + right - 1] == 0 }) {
+            right -= 1
+        }
+        guard left < right else { return nil }
+        if top == 0 && bottom == height && left == 0 && right == width { return image }
+        return image.cropping(to: CGRect(x: left, y: top, width: right - left, height: bottom - top))
     }
 
     private static func sample(_ image: CGImage) -> ScreenshotSupport.ScrollingSample? {
-        // Width can be reduced safely, but vertical rows stay one-for-one with
-        // the source. Resizing both axes turns an integer scroll into a
-        // fractional row offset and destroys an otherwise exact overlap.
-        let width = min(32, image.width)
+        // Keep native vertical rows for exact offsets and enough horizontal
+        // detail to distinguish digits in a wide Terminal. A 32-column thumbnail
+        // can make different digits look identical; the matcher selects a few
+        // informative columns from this wider sample to bound its work.
+        let width = min(256, image.width)
         let height = image.height
         guard width > 0, height > 0 else { return nil }
         var pixels = [UInt8](repeating: 0, count: width * height)
@@ -270,16 +413,42 @@ enum ScreenshotScrollingCapture {
                                                  pixels: pixels)
     }
 
-    private static func stitch(_ slices: [StitchSlice]) -> CGImage? {
+    /// A cropped CGImage may keep its full source storage alive. Drawing the
+    /// new strip into its own bitmap makes the retained-pixel guard truthful.
+    private static func copiedStrip(from image: CGImage,
+                                    columns: Range<Int>,
+                                    topCrop: Int,
+                                    bottomCrop: Int) -> CGImage? {
+        let height = image.height - topCrop - bottomCrop
+        guard image.width > 0, height > 0,
+              topCrop >= 0, bottomCrop >= 0,
+              columns.lowerBound >= 0,
+              columns.upperBound <= image.width,
+              !columns.isEmpty,
+              let source = image.cropping(to: CGRect(x: columns.lowerBound,
+                                                     y: topCrop,
+                                                     width: columns.count,
+                                                     height: height)),
+              let context = CGContext(data: nil,
+                                      width: columns.count,
+                                      height: height,
+                                      bitsPerComponent: 8,
+                                      bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.interpolationQuality = .none
+        context.draw(source, in: CGRect(x: 0, y: 0,
+                                       width: columns.count, height: height))
+        return context.makeImage()
+    }
+
+    private static func stitch(_ slices: [CGImage]) -> CGImage? {
         guard !Task.isCancelled else { return nil }
         guard let first = slices.first else { return nil }
-        guard slices.count > 1 else { return first.image }
-        let width = slices.map(\.image.width).min() ?? first.image.width
-        guard let pieces = ScreenshotSupport.scrollingStitchPieces(
-            frameHeights: slices.map(\.image.height),
-            topCrops: slices.map(\.topCrop))
-        else { return nil }
-        let height = pieces.reduce(0) { $0 + $1.height }
+        guard slices.count > 1 else { return first }
+        let width = slices.map(\.width).min() ?? first.width
+        let height = slices.reduce(0) { $0 + $1.height }
         guard let context = CGContext(data: nil,
                                       width: width,
                                       height: height,
@@ -290,18 +459,19 @@ enum ScreenshotScrollingCapture {
         else { return nil }
         context.interpolationQuality = .none
 
-        for (slice, plan) in zip(slices, pieces) {
+        var destinationY = height
+        for slice in slices {
             guard !Task.isCancelled else { return nil }
-            guard plan.height > 0,
-                  let piece = slice.image.cropping(to: CGRect(x: 0,
-                                                              y: plan.sourceY,
-                                                              width: width,
-                                                              height: plan.height))
+            destinationY -= slice.height
+            guard let piece = slice.cropping(to: CGRect(x: 0,
+                                                        y: 0,
+                                                        width: width,
+                                                        height: slice.height))
             else { return nil }
-            context.draw(piece, in: CGRect(x: 0, y: plan.destinationY,
+            context.draw(piece, in: CGRect(x: 0, y: destinationY,
                                            width: piece.width, height: piece.height))
         }
-        guard !Task.isCancelled else { return nil }
+        guard !Task.isCancelled, destinationY == 0 else { return nil }
         return context.makeImage()
     }
 }

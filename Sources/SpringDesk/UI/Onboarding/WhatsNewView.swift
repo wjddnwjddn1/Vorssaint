@@ -5,61 +5,6 @@ import AppKit
 import AVKit
 import SwiftUI
 
-/// Shown once, automatically, to a user who skipped one or more releases between
-/// updates (e.g. 3.0.2 → 3.0.5), so the changes they missed — not only the
-/// current version — are surfaced. Clean installs, single-step updates and
-/// normal relaunches never see it.
-struct WhatsNewView: View {
-    let releases: [ReleaseNotes]
-    var onClose: () -> Void
-    var onDontShowAgain: () -> Void
-
-    @ObservedObject private var l10n = L10n.shared
-
-    var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            ScrollView {
-                ReleaseNotesContent(releases: releases)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 28)
-                    .padding(.vertical, 22)
-            }
-            Divider()
-            footer
-        }
-        .frame(width: 640, height: 600)
-        .background(Color(nsColor: .windowBackgroundColor))
-    }
-
-    private var header: some View {
-        HStack {
-            Text(l10n.s.tabReleaseNotes)
-                .font(.system(size: 22, weight: .bold))
-            Spacer()
-        }
-        .padding(.horizontal, 28)
-        .padding(.top, 24)
-        .padding(.bottom, 16)
-    }
-
-    private var footer: some View {
-        HStack {
-            Button(l10n.s.whatsNewDontShowAgain) {
-                onDontShowAgain()
-            }
-            Spacer()
-            Button(l10n.s.menuClose) {
-                onClose()
-            }
-            .keyboardShortcut(.defaultAction)
-            .buttonStyle(.borderedProminent)
-        }
-        .padding(16)
-    }
-}
-
 /// Pre-install preview window content: shows the next version's full changelog —
 /// the same notes that ship with the release — so the user can decide before any
 /// download starts. Opened from both the Settings install button and the menu
@@ -71,6 +16,7 @@ struct UpdatePreviewView: View {
     var onCancel: () -> Void
 
     @ObservedObject private var l10n = L10n.shared
+    @State private var skipNextTime = false
 
     private var release: ReleaseNotes {
         // The release body is the changelog section without its `## [..]` header;
@@ -101,13 +47,23 @@ struct UpdatePreviewView: View {
 
             Divider()
 
-            HStack {
+            HStack(spacing: 12) {
+                Toggle(FeatureStrings.whatsNew(l10n.language).skipPreviewCheckbox, isOn: $skipNextTime)
+                    .toggleStyle(.checkbox)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
                 Button(l10n.s.uninstallerCancel) { onCancel() }
                     .keyboardShortcut(.cancelAction)
-                Spacer()
-                Button(l10n.s.updateInstallButton) { onUpdate() }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
+                Button(l10n.s.updateInstallButton) {
+                    // Saved only on Update: ticking the box and then cancelling
+                    // must not turn the next update into a silent install.
+                    if skipNextTime {
+                        UserDefaults.standard.set(false, forKey: DefaultsKey.showReleaseNotesBeforeUpdate)
+                    }
+                    onUpdate()
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
             }
             .padding(16)
         }
@@ -121,7 +77,6 @@ struct UpdateShowcaseIntroView: View {
 
     @StateObject private var mediaLoader = UpdateShowcaseMediaLoader()
     @ObservedObject private var l10n = L10n.shared
-    @Environment(\.openURL) private var openURL
     @State private var step: Step = .demo
 
     private enum Step {
@@ -212,50 +167,7 @@ struct UpdateShowcaseIntroView: View {
     }
 
     private var supportContent: some View {
-        VStack(spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(Theme.spaceGradient)
-                    .frame(width: 74, height: 74)
-                Image(systemName: "heart.fill")
-                    .font(.system(size: 28, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-
-            Text(l10n.s.supportIntroTitle)
-                .font(.system(size: 22, weight: .bold))
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Text(l10n.s.supportIntroMessage)
-                .font(.system(size: 13.5))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 430)
-
-            HStack(spacing: 10) {
-                Button {
-                    openURL(AppInfo.repositoryURL)
-                } label: {
-                    Label(l10n.s.supportIntroStarButton, systemImage: "star.fill")
-                }
-                .buttonStyle(.borderedProminent)
-
-                Button {
-                    openURL(AppInfo.donateURL)
-                } label: {
-                    Label(l10n.s.supportIntroSponsorButton, systemImage: "heart.fill")
-                }
-                .buttonStyle(.bordered)
-            }
-            .padding(.top, 4)
-
-            Text(l10n.s.donateThanks)
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-                .padding(.top, 2)
-        }
+        UpdateSupportContent()
     }
 }
 
@@ -264,183 +176,91 @@ struct UpdateSupportIntroView: View {
     var onFinish: () -> Void
 
     @ObservedObject private var l10n = L10n.shared
-    @Environment(\.openURL) private var openURL
-    @State private var step: SupportUpdateIntroStep
-    @State private var isMovingForward = true
 
-    init(initialStep: SupportUpdateIntroStep = .community,
-         onFinish: @escaping () -> Void) {
-        self.onFinish = onFinish
-        _step = State(initialValue: initialStep)
+    var body: some View {
+        VStack(spacing: 18) {
+            UpdateSupportContent()
+
+            HStack {
+                Spacer()
+                Button(l10n.s.supportIntroDoneButton, action: onFinish)
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.bordered)
+                    .tint(.secondary)
+            }
+        }
+        .padding(.horizontal, 28)
+        .padding(.top, 24)
+        .padding(.bottom, 18)
+        .frame(width: 560)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+private struct UpdateSupportContent: View {
+    @ObservedObject private var l10n = L10n.shared
+    @Environment(\.openURL) private var openURL
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var donateThanksText: String {
+        let thanks = l10n.s.donateThanks
+        return colorScheme == .dark
+            ? thanks.replacingOccurrences(of: "🖤", with: "🤍")
+            : thanks
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ZStack {
-                if step == .community {
-                    communityContent
-                        .transition(pageTransition)
-                } else {
-                    supportContent
-                        .transition(pageTransition)
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 14) {
+                ZStack {
+                    Circle()
+                        .fill(Theme.spaceGradient)
+                        .frame(width: 44, height: 44)
+                    Image(systemName: "heart.fill")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(.white)
                 }
+                .accessibilityHidden(true)
+
+                Text(l10n.s.supportIntroTitle)
+                    .font(.system(size: 20, weight: .bold))
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(.horizontal, 34)
-            .clipped()
-
-            Divider()
-
-            footer
-        }
-        .frame(width: 560, height: 500)
-        .background(Color(nsColor: .windowBackgroundColor))
-    }
-
-    private var pageTransition: AnyTransition {
-        .asymmetric(
-            insertion: .move(edge: isMovingForward ? .trailing : .leading)
-                .combined(with: .opacity),
-            removal: .move(edge: isMovingForward ? .leading : .trailing)
-                .combined(with: .opacity)
-        )
-    }
-
-    private func move(to destination: SupportUpdateIntroStep, forward: Bool) {
-        isMovingForward = forward
-        withAnimation(.easeInOut(duration: 0.3)) {
-            step = destination
-        }
-    }
-
-    private var communityContent: some View {
-        VStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 17, style: .continuous)
-                    .fill(Color.black)
-                    .frame(width: 74, height: 74)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 17, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
-                    )
-                    .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
-                XLogoShape()
-                    .fill(Color.white, style: FillStyle(eoFill: true))
-                    .frame(width: 36, height: 36)
-            }
-
-            Text(l10n.s.communityIntroTitle)
-                .font(.system(size: 22, weight: .bold))
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Text(l10n.s.communityIntroMessage)
-                .font(.system(size: 13.5))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 440)
-
-            Button {
-                openURL(AppInfo.communityURL)
-            } label: {
-                HStack(spacing: 8) {
-                    XLogoShape()
-                        .fill(Color.white, style: FillStyle(eoFill: true))
-                        .frame(width: 13, height: 13)
-                    Text(l10n.s.communityIntroFollowButton)
-                }
-            }
-            .buttonStyle(XFollowButtonStyle())
-            .padding(.top, 4)
-
-            Text(AppInfo.communityURL.absoluteString
-                .replacingOccurrences(of: "https://", with: ""))
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-                .padding(.top, 2)
-        }
-    }
-
-    private var supportContent: some View {
-        VStack(spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(Theme.spaceGradient)
-                    .frame(width: 74, height: 74)
-                Image(systemName: "heart.fill")
-                    .font(.system(size: 28, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-
-            Text(l10n.s.supportIntroTitle)
-                .font(.system(size: 22, weight: .bold))
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
 
             Text(l10n.s.supportIntroMessage)
                 .font(.system(size: 13.5))
                 .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 430)
 
-            HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
+                Button {
+                    openURL(AppInfo.coffeeURL)
+                } label: {
+                    Label(l10n.s.supportIntroCoffeeButton,
+                          systemImage: "cup.and.saucer.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+
                 Button {
                     openURL(AppInfo.repositoryURL)
                 } label: {
-                    Label(l10n.s.supportIntroStarButton, systemImage: "star.fill")
+                    Label(l10n.s.supportIntroStarHint, systemImage: "star")
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .buttonStyle(.borderedProminent)
-
-                Button {
-                    openURL(AppInfo.donateURL)
-                } label: {
-                    Label(l10n.s.supportIntroSponsorButton, systemImage: "heart.fill")
-                }
-                .buttonStyle(.bordered)
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help(l10n.s.supportIntroStarButton)
+                .accessibilityLabel(l10n.s.supportIntroStarButton)
             }
-            .padding(.top, 4)
 
-            Button {
-                openURL(AppInfo.coffeeURL)
-            } label: {
-                Label(l10n.s.keepAwakeActiveIconCoffee, systemImage: "cup.and.saucer.fill")
-            }
-            .buttonStyle(.bordered)
-
-            Text(l10n.s.donateThanks)
+            Text(donateThanksText)
                 .font(.caption)
                 .foregroundStyle(.tertiary)
-                .padding(.top, 2)
         }
-    }
-
-    private var footer: some View {
-        HStack {
-            if let previous = step.previous {
-                Button(l10n.s.obBack) {
-                    move(to: previous, forward: false)
-                }
-            }
-            Spacer()
-            if let next = step.next {
-                Button(l10n.s.obContinue) {
-                    move(to: next, forward: true)
-                }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-            } else {
-                Button(l10n.s.supportIntroDoneButton) {
-                    onFinish()
-                }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-            }
-        }
-        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -474,28 +294,6 @@ struct XLogoShape: Shape {
         path.addLine(to: point(5.117, 4.126))
         path.closeSubpath()
         return path
-    }
-}
-
-/// X-branded call to action: white label on a black capsule, readable in both
-/// appearances thanks to the faint outline.
-private struct XFollowButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 13.5, weight: .semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 9)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(Color.black)
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
-            )
-            .opacity(configuration.isPressed ? 0.75 : 1)
-            .contentShape(Capsule(style: .continuous))
     }
 }
 

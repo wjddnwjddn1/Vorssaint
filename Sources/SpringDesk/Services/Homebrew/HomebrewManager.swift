@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 
+import AppKit
 import Combine
+import Darwin
 import Foundation
 
 final class HomebrewManager: ObservableObject {
@@ -41,7 +43,12 @@ final class HomebrewManager: ObservableObject {
     private var popularityLoads: Set<HomebrewPackageKind> = []
     private var activeProcess: Process?
     private var cancelRequested = false
+    private var ownershipLoads: [String: [(Result<HomebrewPackage?, HomebrewOwnershipError>) -> Void]] = [:]
     private var completedOperationCleanup: DispatchWorkItem?
+    private var dismissedStatus: HomebrewOperationStatus?
+    private let detectBrewPath: () -> String?
+    private let processForCommand: (HomebrewCommand) -> Process
+    private let scheduleCleanup: (TimeInterval, DispatchWorkItem) -> Void
     private lazy var analyticsSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 6
@@ -57,11 +64,43 @@ final class HomebrewManager: ObservableObject {
         outdatedPackagesByID.count
     }
 
-    private init() {
+    var operationOutput: HomebrewOperationOutput? {
+        if let operationStatus { return .status(operationStatus) }
+        guard let dismissedStatus, !log.isEmpty else { return nil }
+        return .lastLog(dismissedStatus)
+    }
+
+    // The checklist already shows a matching status card. Its last run must
+    // also be reachable from the completion screen or after changing targets.
+    func uninstallerLastLog(showingPackageID: String?) -> HomebrewOperationStatus? {
+        guard let status = operationStatus ?? dismissedStatus,
+              status.fromUninstaller, !status.isActive,
+              operationStatus == nil || status.package?.id != showingPackageID,
+              !log.isEmpty || status.result == .failed || status.result == .needsTerminal else { return nil }
+        return status
+    }
+
+    private convenience init() {
+        self.init(detectBrewPath: {
+            HomebrewCommandBuilder.candidatePaths.first { FileManager.default.isExecutableFile(atPath: $0) }
+        }, processForCommand: HomebrewManager.makeProcess, scheduleCleanup: { delay, item in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        })
+    }
+
+    init(detectBrewPath: @escaping () -> String?,
+         processForCommand: @escaping (HomebrewCommand) -> Process,
+         scheduleCleanup: @escaping (TimeInterval, DispatchWorkItem) -> Void) {
+        self.detectBrewPath = detectBrewPath
+        self.processForCommand = processForCommand
+        self.scheduleCleanup = scheduleCleanup
         brewPath = detectBrewPath()
     }
 
-    func refreshInstalled() {
+    /// - Parameter clearingError: pass `false` when refreshing straight after a
+    ///   failed operation, so the reason that operation gave is still on screen
+    ///   while the fresh state loads.
+    func refreshInstalled(clearingError: Bool = true) {
         guard let brewPath = detectBrewPath() else {
             self.brewPath = nil
             installed = []
@@ -70,7 +109,7 @@ final class HomebrewManager: ObservableObject {
             outdatedGeneration += 1
             outdatedPackagesByID = [:]
             isLoadingOutdated = false
-            errorMessage = nil
+            if clearingError { errorMessage = nil }
             isShellConfigured = true
             shellConfigProfilePath = nil
             didOpenShellConfig = false
@@ -79,7 +118,7 @@ final class HomebrewManager: ObservableObject {
         self.brewPath = brewPath
         updateShellConfigStatus(brewPath: brewPath)
         isLoadingInstalled = true
-        errorMessage = nil
+        if clearingError { errorMessage = nil }
         clearUntrustedTap()
         let command = HomebrewCommandBuilder.installed(brewPath: brewPath)
         run(command) { [weak self] status, output in
@@ -99,6 +138,8 @@ final class HomebrewManager: ObservableObject {
                 }
                 do {
                     self.installed = try HomebrewParser.parseInfoCommandOutput(output).map(self.packageEnriched)
+                    self.searchResults = HomebrewSearchResults.reconciled(self.searchResults,
+                                                                         installed: self.installed)
                     self.didOpenInstaller = false
                     if let selected = self.selectedPackage {
                         self.selectedPackage = self.packageEnriched(self.installed.first { $0.id == selected.id } ?? selected)
@@ -195,8 +236,41 @@ final class HomebrewManager: ObservableObject {
         perform(.install, package: package)
     }
 
-    func uninstall(_ package: HomebrewPackage) {
-        perform(.uninstall, package: package)
+    func uninstall(_ package: HomebrewPackage, fromUninstaller: Bool = false) {
+        perform(.uninstall, package: package, fromUninstaller: fromUninstaller)
+    }
+
+    /// Removal needs a fresh inventory: an app may have just been installed
+    /// outside SpringDesk. Concurrent requests for the same path share one read.
+    /// A failed read must never be mistaken for an unmanaged app.
+    func packageManagingApplication(at url: URL,
+                                    completion: @escaping (Result<HomebrewPackage?, HomebrewOwnershipError>) -> Void) {
+        let path = url.standardizedFileURL.path
+        if ownershipLoads[path] != nil {
+            ownershipLoads[path]?.append(completion)
+            return
+        }
+        ownershipLoads[path] = [completion]
+        guard let brewPath = brewPath ?? detectBrewPath() else {
+            finishOwnershipLoad(path: path, result: .success(nil))
+            return
+        }
+        self.brewPath = brewPath
+        run(HomebrewCommandBuilder.installed(brewPath: brewPath)) { [weak self] status, output in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard status == 0,
+                      let records = try? HomebrewParser.parseInstalledCaskRecords(output) else {
+                    self.finishOwnershipLoad(path: path, result: .failure(.unavailable))
+                    return
+                }
+                let result = HomebrewOwnershipSupport.packageManagingApplication(
+                    atPath: path,
+                    installed: records
+                )
+                self.finishOwnershipLoad(path: path, result: result)
+            }
+        }
     }
 
     func upgrade(_ package: HomebrewPackage) {
@@ -227,16 +301,22 @@ final class HomebrewManager: ObservableObject {
     func cancelOperation() {
         guard operation != nil else { return }
         cancelRequested = true
-        activeProcess?.terminate()
+        if let activeProcess {
+            Self.stop(activeProcess)
+        }
         appendLog("\nCancelled.\n")
     }
 
     func clearLog() {
         completedOperationCleanup?.cancel()
         completedOperationCleanup = nil
+        dismissedStatus = nil
         log = ""
         terminalFallbackCommand = nil
         if operation == nil {
+            if operationStatus?.result == .failed, errorMessage == operationStatus?.lastActivity {
+                errorMessage = nil
+            }
             operationStatus = nil
         }
     }
@@ -248,8 +328,8 @@ final class HomebrewManager: ObservableObject {
 
     func openHomebrewInstaller() {
         errorMessage = nil
-        if openTerminal(command: HomebrewCommandBuilder.installerCommand) {
-            didOpenInstaller = true
+        openTerminal(command: HomebrewCommandBuilder.installerCommand) { [weak self] in
+            self?.didOpenInstaller = true
         }
     }
 
@@ -258,8 +338,8 @@ final class HomebrewManager: ObservableObject {
         self.brewPath = brewPath
         errorMessage = nil
         let command = HomebrewCommandBuilder.shellConfigCommand(brewPath: brewPath)
-        if openTerminal(command: command) {
-            didOpenShellConfig = true
+        openTerminal(command: command) { [weak self] in
+            self?.didOpenShellConfig = true
         }
     }
 
@@ -273,41 +353,51 @@ final class HomebrewManager: ObservableObject {
         updateShellConfigStatus(brewPath: brewPath)
     }
 
-    @discardableResult
-    private func openTerminal(command: String) -> Bool {
-        let source = """
-        tell application "Terminal"
-            activate
-            do script \(appleScriptString(command))
-        end tell
-        """
-        // In-process Apple Events (see AppleScriptRunner): the Terminal Automation
-        // consent is attributed to this app and re-requested if it was lost,
-        // instead of a fragile osascript subprocess. Same permission as before.
-        let result = AppleScriptRunner.run(source)
-        if !result.ok {
-            errorMessage = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            return false
+    /// Opens the command in the person's own terminal (see
+    /// `HomebrewTerminalScript`), with no Automation consent involved;
+    /// `opened` runs on the main thread once macOS has handed it over.
+    private func openTerminal(command: String, opened: (() -> Void)? = nil) {
+        let script: URL
+        do {
+            script = try HomebrewTerminalScript.write(command: command)
+        } catch {
+            errorMessage = error.localizedDescription
+            return
         }
-        return true
+        NSWorkspace.shared.open(script, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
+            DispatchQueue.main.async {
+                guard let error else {
+                    opened?()
+                    return
+                }
+                // Nothing ran the script, so nothing deleted it; a file that is
+                // already gone needs no report.
+                try? FileManager.default.removeItem(at: script)
+                self?.errorMessage = error.localizedDescription
+            }
+        }
     }
 
     private func perform(_ action: HomebrewOperation.Action,
                          package: HomebrewPackage?,
-                         command commandOverride: HomebrewCommand? = nil) {
+                         command commandOverride: HomebrewCommand? = nil,
+                         fromUninstaller: Bool = false) {
         guard operation == nil else { return }
         guard let brewPath = brewPath ?? detectBrewPath() else { return }
         guard let command = commandOverride
                 ?? standardCommand(for: action, package: package, brewPath: brewPath) else { return }
+        dismissedStatus = nil
         operation = HomebrewOperation(action: action, package: package)
+        let startedAt = Date()
         operationStatus = HomebrewOperationStatus(action: action,
                                                   package: package,
                                                   phase: initialPhase(for: action),
                                                   result: .running,
                                                   progressFraction: nil,
-                                                  startedAt: Date(),
+                                                  startedAt: startedAt,
                                                   finishedAt: nil,
-                                                  lastActivity: nil)
+                                                  lastActivity: nil,
+                                                  fromUninstaller: fromUninstaller)
         terminalFallbackCommand = nil
         errorMessage = nil
         clearUntrustedTap()
@@ -317,45 +407,76 @@ final class HomebrewManager: ObservableObject {
         log = ""
         runStreaming(command,
                      onOutput: { [weak self] chunk in
-                         self?.appendLog(chunk)
-                         self?.updateOperationStatus(from: chunk, action: action)
+                         guard let self, self.operation != nil,
+                               self.operationStatus?.startedAt == startedAt else { return }
+                         self.appendLog(chunk)
+                         self.updateOperationStatus(from: chunk, action: action)
                      }) { [weak self] status, output in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.activeProcess = nil
                 self.operation = nil
+                // A pipe read may end midway through a UTF-8 scalar. The
+                // complete stream and errors that prevented launch arrive here.
+                self.log = HomebrewOperationOutput.retainedText(output)
+                if self.cancelRequested { self.appendLog("\nCancelled.\n") }
                 if status == 0 {
                     self.markOperationComplete(result: .succeeded,
                                                phase: .refreshing,
                                                activity: nil)
+                    if action.clearsSelectionOnSuccess {
+                        if self.selectedPackage?.id == package?.id {
+                            self.clearSelection()
+                        }
+                    }
                     self.refreshInstalled()
-                    if let package {
+                    if !action.clearsSelectionOnSuccess, let package {
                         self.select(package)
                     }
                 } else if self.cancelRequested {
                     self.markOperationComplete(result: .cancelled,
                                                phase: self.operationStatus?.phase ?? .finalizing,
                                                activity: nil)
+                    self.refreshInstalled(clearingError: false)
                 } else if HomebrewCommandBuilder.needsTerminalFallback(output: output) {
                     self.terminalFallbackCommand = HomebrewCommandBuilder.shellCommand(command)
                     self.markOperationComplete(result: .needsTerminal,
                                                phase: self.operationStatus?.phase ?? .finalizing,
                                                activity: HomebrewProgressParser.visibleError(from: output))
+                    // Same partly-done case: `upgrade` moves the formulae, then a
+                    // cask asks for a password and brew stops there.
+                    self.refreshInstalled(clearingError: false)
                 } else if let tap = HomebrewCommandBuilder.untrustedTapName(fromOutput: output) {
-                    self.presentUntrustedTap(tap) { [weak self] in self?.perform(action, package: package) }
+                    self.presentUntrustedTap(tap) { [weak self] in
+                        self?.perform(action, package: package, command: commandOverride, fromUninstaller: fromUninstaller)
+                    }
                     self.markOperationComplete(result: .failed,
                                                phase: self.operationStatus?.phase ?? .finalizing,
                                                activity: nil)
+                    // No refresh here: `refreshInstalled` calls `clearUntrustedTap()`,
+                    // which would drop the prompt and retry closure just installed.
                 } else {
                     let message = HomebrewProgressParser.visibleError(from: output)
-                    self.errorMessage = message.isEmpty ? output.trimmingCharacters(in: .whitespacesAndNewlines) : message
+                    let reason = message.isEmpty ? output.trimmingCharacters(in: .whitespacesAndNewlines) : message
+                    self.errorMessage = HomebrewOperationOutput.retainedText(reason)
                     self.markOperationComplete(result: .failed,
                                                phase: self.operationStatus?.phase ?? .finalizing,
                                                activity: self.errorMessage)
+                    // brew reports a run as failed when it could not do all of it,
+                    // not only when it did none of it: one disabled package makes
+                    // `upgrade` skip that one, upgrade the rest and still exit
+                    // non-zero. Re-read regardless, or the panel keeps showing the
+                    // versions from before a run that moved most of them.
+                    self.refreshInstalled(clearingError: false)
                 }
                 self.cancelRequested = false
             }
         }
+    }
+
+    private func finishOwnershipLoad(path: String, result: Result<HomebrewPackage?, HomebrewOwnershipError>) {
+        let completions = ownershipLoads.removeValue(forKey: path) ?? []
+        completions.forEach { $0(result) }
     }
 
     private func standardCommand(for action: HomebrewOperation.Action,
@@ -386,7 +507,7 @@ final class HomebrewManager: ObservableObject {
             status.progressFraction = progress
         }
         if let activity = HomebrewProgressParser.activity(in: chunk) {
-            status.lastActivity = activity
+            status.lastActivity = HomebrewOperationOutput.retainedText(activity)
         }
         operationStatus = status
     }
@@ -425,7 +546,7 @@ final class HomebrewManager: ObservableObject {
             status.progressFraction = 1
         }
         if let activity, !activity.isEmpty {
-            status.lastActivity = activity
+            status.lastActivity = HomebrewOperationOutput.retainedText(activity)
         }
         operationStatus = status
         scheduleCompletedOperationCleanup(result: result,
@@ -528,38 +649,22 @@ final class HomebrewManager: ObservableObject {
                                                    targetID: String,
                                                    finishedAt: Date?) {
         completedOperationCleanup?.cancel()
-        guard result != .running,
-              let finishedAt else { return }
-        let delay: TimeInterval
-        let clearsWholeStatus: Bool
-        switch result {
-        case .succeeded:
-            delay = 8
-            clearsWholeStatus = true
-        case .cancelled:
-            delay = 6
-            clearsWholeStatus = true
-        case .failed, .needsTerminal:
-            delay = 20
-            clearsWholeStatus = false
-        case .running:
-            return
-        }
-
+        completedOperationCleanup = nil
+        // Keep the output and its identity when the live card expires.
+        guard let finishedAt,
+              let delay = HomebrewCompletedOperationCleanup.cardDismissalDelay(result: result) else { return }
         let item = DispatchWorkItem { [weak self] in
             guard let self,
                   self.operation == nil,
                   self.operationStatus?.targetID == targetID,
                   self.operationStatus?.finishedAt == finishedAt else { return }
-            self.log = ""
-            if clearsWholeStatus {
-                self.terminalFallbackCommand = nil
-                self.operationStatus = nil
-            }
+            self.dismissedStatus = self.log.isEmpty ? nil : self.operationStatus
+            self.terminalFallbackCommand = nil
+            self.operationStatus = nil
             self.completedOperationCleanup = nil
         }
         completedOperationCleanup = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        scheduleCleanup(delay, item)
     }
 
     /// One click on the trust card: marks the tap as trusted for Homebrew
@@ -595,55 +700,69 @@ final class HomebrewManager: ObservableObject {
         untrustedTapRetry = nil
     }
 
-    private func detectBrewPath() -> String? {
-        HomebrewCommandBuilder.candidatePaths.first {
-            FileManager.default.isExecutableFile(atPath: $0)
+    /// Timeout for read-only Homebrew commands (info, search, outdated).
+    /// These are normally fast, but a hung NFS share or locked database can
+    /// make them stall indefinitely.
+    private static let brewReadTimeout: TimeInterval = 30
+    /// Install/upgrade/uninstall run on the same serial queue as every read, so a
+    /// hung one must end eventually. A big download, a source build and a copy into
+    /// Applications are all slow but never silent, so the bound is on silence: a cap
+    /// on total time would end work that was still going.
+    private static let brewSilenceTimeout: TimeInterval = 15 * 60
+    private static let processTerminationGrace: TimeInterval = 2
+
+    /// SIGTERM is cooperative. Escalate only when a command ignores it so a
+    /// cancelled or timed-out operation cannot keep the serial queue forever.
+    private static func stop(_ process: Process, finished: DispatchSemaphore? = nil) {
+        guard process.isRunning else { return }
+        process.terminate()
+        if let finished {
+            if finished.wait(timeout: .now() + processTerminationGrace) == .timedOut,
+               process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+                _ = finished.wait(timeout: .now() + processTerminationGrace)
+            }
+            return
         }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + processTerminationGrace) {
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+    }
+
+    /// Called on `workQueue` only: the first `HomebrewEnvironment.forBrew` read
+    /// waits on the login shell.
+    private static func makeProcess(_ command: HomebrewCommand) -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: command.executable)
+        process.arguments = command.arguments
+        process.environment = HomebrewEnvironment.forBrew
+        return process
     }
 
     private func run(_ command: HomebrewCommand,
                      completion: @escaping (_ status: Int32, _ output: String) -> Void) {
         workQueue.async {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: command.executable)
-            process.arguments = command.arguments
+            let process = self.processForCommand(command)
             let pipe = Pipe()
             process.standardOutput = pipe
             process.standardError = pipe
-            do {
-                try process.run()
-            } catch {
-                completion(-1, error.localizedDescription)
-                return
-            }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            completion(process.terminationStatus, String(data: data, encoding: .utf8) ?? "")
-        }
-    }
-
-    private func runStreaming(_ command: HomebrewCommand,
-                              onOutput: @escaping (String) -> Void,
-                              completion: @escaping (_ status: Int32, _ output: String) -> Void) {
-        workQueue.async { [weak self] in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: command.executable)
-            process.arguments = command.arguments
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-            var output = Data()
+            var data = Data()
             let lock = NSLock()
+            let drained = DispatchSemaphore(value: 0)
             pipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                guard !data.isEmpty else { return }
-                lock.lock()
-                output.append(data)
-                lock.unlock()
-                if let chunk = String(data: data, encoding: .utf8) {
-                    DispatchQueue.main.async { onOutput(chunk) }
+                let chunk = handle.availableData
+                guard !chunk.isEmpty else {
+                    drained.signal()
+                    return
                 }
+                lock.lock()
+                data.append(chunk)
+                lock.unlock()
             }
+            let finished = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in finished.signal() }
             do {
                 try process.run()
             } catch {
@@ -651,31 +770,85 @@ final class HomebrewManager: ObservableObject {
                 completion(-1, error.localizedDescription)
                 return
             }
-            DispatchQueue.main.async { self?.activeProcess = process }
-            process.waitUntilExit()
-            pipe.fileHandleForReading.readabilityHandler = nil
-            let remainder = pipe.fileHandleForReading.readDataToEndOfFile()
-            if !remainder.isEmpty {
-                lock.lock()
-                output.append(remainder)
-                lock.unlock()
+            if finished.wait(timeout: .now() + Self.brewReadTimeout) == .timedOut {
+                Self.stop(process, finished: finished)
             }
+            _ = drained.wait(timeout: .now() + 1)
+            pipe.fileHandleForReading.readabilityHandler = nil
+            try? pipe.fileHandleForReading.close()
             lock.lock()
-            let finalOutput = String(data: output, encoding: .utf8) ?? ""
+            let output = String(data: data, encoding: .utf8) ?? ""
             lock.unlock()
-            completion(process.terminationStatus, finalOutput)
+            completion(process.isRunning ? -1 : process.terminationStatus, output)
+        }
+    }
+
+    private func runStreaming(_ command: HomebrewCommand,
+                              onOutput: @escaping (String) -> Void,
+                              completion: @escaping (_ status: Int32, _ output: String) -> Void) {
+        let processForCommand = self.processForCommand
+        workQueue.async { [weak self] in
+            let process = processForCommand(command)
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+            var output = Data()
+            var lastOutput = Date()
+            let lock = NSLock()
+            let drained = DispatchSemaphore(value: 0)
+            pipe.fileHandleForReading.readabilityHandler = { handle in
+                let data = handle.availableData
+                guard !data.isEmpty else {
+                    drained.signal()
+                    return
+                }
+                lock.lock()
+                output.append(data)
+                lastOutput = Date()
+                lock.unlock()
+                if let chunk = String(data: data, encoding: .utf8) {
+                    DispatchQueue.main.async { onOutput(chunk) }
+                }
+            }
+            let finished = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in finished.signal() }
+            do {
+                try process.run()
+            } catch {
+                pipe.fileHandleForReading.readabilityHandler = nil
+                completion(-1, error.localizedDescription)
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.activeProcess = process
+                if self.cancelRequested { Self.stop(process) }
+            }
+            while finished.wait(timeout: .now() + Self.brewSilenceTimeout) == .timedOut {
+                lock.lock()
+                let silence = Date().timeIntervalSince(lastOutput)
+                lock.unlock()
+                if silence >= Self.brewSilenceTimeout {
+                    Self.stop(process, finished: finished)
+                    break
+                }
+            }
+            _ = drained.wait(timeout: .now() + 1)
+            pipe.fileHandleForReading.readabilityHandler = nil
+            try? pipe.fileHandleForReading.close()
+            lock.lock()
+            let finalOutput = String(decoding: output, as: UTF8.self)
+            lock.unlock()
+            completion(process.isRunning ? -1 : process.terminationStatus, finalOutput)
         }
     }
 
     private func appendLog(_ text: String) {
-        log.append(text)
-    }
-
-    private func appleScriptString(_ value: String) -> String {
-        let escaped = value
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        return "\"\(escaped)\""
+        if log.utf8.count + text.utf8.count <= HomebrewOperationOutput.byteLimit {
+            log.append(text)
+        } else {
+            log = HomebrewOperationOutput.retainedText(log + text)
+        }
     }
 }
 

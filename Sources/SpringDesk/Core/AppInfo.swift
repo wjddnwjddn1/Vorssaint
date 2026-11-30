@@ -6,20 +6,12 @@ import Foundation
 /// Static identity of the app, shared by UI, notifications and tooling.
 enum AppInfo {
     static let name = "SpringDesk"
-    static let copyright = "Based on Vorssaint © 2026 Vorssaint contributors; Intel fork and local changes credited in ATTRIBUTION.md"
-    static let websiteURL = URL(string: "https://github.com/wjddnwjddn1/Vorssaint")!
-    static let repositoryURL = URL(string: "https://github.com/wjddnwjddn1/Vorssaint")!
-    /// The sponsors page. The project stays free; sponsorships and stars are how
-    /// the community keeps it alive. Confirm the handle is exactly right before
-    /// shipping to main.
-    static let donateURL = repositoryURL
-    /// The other way to give, kept as a quiet second option for the people who
-    /// already give that way.
-    static let coffeeURL = repositoryURL
-    /// Where previews of upcoming features are posted between weekly releases.
-    /// Handle taken from the owner's GitHub profile (twitter_username).
-    static let communityHandle = "SpringDesk (unofficial)"
-    static let communityURL = repositoryURL
+    static let copyright = "© 2026 SpringDesk"
+    static let websiteURL = URL(string: "https://vorssaint.com")!
+    static let repositoryURL = URL(string: "https://github.com/wjddnwjddn1/SpringDesk")!
+    static let coffeeURL = URL(string: "https://buymeacoffee.com/vorssaint")!
+    static let discordURL = URL(string: "https://discord.gg/M6BwWH4BJp")!
+    static let socialURL = URL(string: "https://x.com/vorssaint")!
 
     /// The bundle version. The fallback only applies to the bare binary
     /// (e.g. `--selftest`), never the shipped app, which reads its Info.plist.
@@ -31,6 +23,15 @@ enum AppInfo {
     /// It is never published and never auto-updates; all work is tested here first.
     static var isDeveloperBuild: Bool {
         (Bundle.main.bundleIdentifier ?? "").hasSuffix(".dev")
+    }
+
+    /// True when the current version is a pre-release (e.g. 3.3.4-beta.1 or 3.3.4-rc.1).
+    static var isBeta: Bool {
+        if isDeveloperBuild && UserDefaults.standard.bool(forKey: DefaultsKey.simulateBetaUI) {
+            return true
+        }
+        let v = version.lowercased()
+        return v.contains("-beta") || v.contains("-rc") || v.contains("-alpha")
     }
 
     /// The git commit a Developer build was compiled from, e.g. "ed2ebba · 2026-06-15 21:30"
